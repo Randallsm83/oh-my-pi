@@ -461,6 +461,37 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 	});
 });
 
+const zshPath = Bun.which("zsh");
+
+describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
+	it("keeps a tool-command line on the embedded engine while plain lines run in the user shell", async () => {
+		const shellConfig = spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: zshPath!,
+			args: ["-c"],
+			// An empty ZDOTDIR keeps the developer's own zsh startup files out of the run.
+			env: { PATH: Bun.env.PATH ?? "", HOME: cwd, ZDOTDIR: cwd },
+			prefix: undefined,
+		});
+		try {
+			const executed: unknown[] = [];
+			const tool = new BashTool(
+				bashSession([flagTool("fake", executed)], {
+					settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bash.userShell": true }),
+				}),
+			);
+
+			// Control: a plain line does run in zsh.
+			expect((await run(tool, 'echo "zsh=$ZSH_VERSION"')).text).toMatch(/zsh=\d/);
+
+			const { text } = await run(tool, "fake --flag v");
+			expect(text).toContain("fake:v");
+			expect(executed).toEqual([{ flag: "v" }]);
+		} finally {
+			shellConfig.mockRestore();
+		}
+	});
+});
+
 describe.skipIf(process.platform === "win32")("tool commands in eval sh()", () => {
 	it("runs a mounted tool and reports it under its tool name", async () => {
 		const executed: unknown[] = [];

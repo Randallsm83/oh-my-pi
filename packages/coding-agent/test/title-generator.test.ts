@@ -491,7 +491,7 @@ describe("title generator", () => {
 // The terminal title runtime is a module-global composing the emitted title from an extension override, a run-state
 // separator (spinner frame, static WSL `:`, `>` or `!`) and the session label. These tests pin what reaches the sink
 // (OSC `ESC]0;<title>BEL` on stdout, or the native `SetConsoleTitleW` mock on win32). `isTerminalHeadless()` defaults
-// to true under `bun test` and `setTerminalTitle` needs `process.stdout.isTTY`, so both are forced open.
+// to true under `bun test` and title writes need `process.stdout.isTTY`, so both are forced open.
 
 const OSC_TITLE_RE = /\x1b\]0;([\s\S]*?)\x07/;
 const SPINNER_FRAMES = TERMINAL_TITLE_SPINNER_STYLES.centered;
@@ -621,6 +621,25 @@ describe("terminal title runtime", () => {
 		expectWorkingSeparator(last, "my-session");
 	});
 
+	it("publishes every run-state transition to the pane-local WezTerm variable", () => {
+		withPlatform("win32", () => {
+			process.env.WEZTERM_PANE = "state-test";
+			setSessionTerminalTitle("stateful-project");
+			writes.length = 0;
+			native.succeeds = false;
+
+			setTerminalTitleState("working");
+			setTerminalTitleState("attention");
+			setTerminalTitleState("idle");
+
+			const prefix = "\x1b]1337;SetUserVar=OMP_TITLE=";
+			const publishedTitles = writes
+				.filter(frame => frame.startsWith(prefix))
+				.map(frame => Buffer.from(frame.slice(prefix.length, -1), "base64").toString());
+			expect(publishedTitles).toEqual(["π : stateful-project", "π ! stateful-project", "π > stateful-project"]);
+		});
+	});
+
 	it("animates the working title on Windows", () => {
 		withPlatform("win32", () => {
 			setTerminalTitleSpinnerStyle("line");
@@ -746,5 +765,29 @@ describe("terminal title runtime", () => {
 			setTerminalTitlePullRequest(undefined);
 		}
 		expectWorkingSeparator(emittedTitles().at(-1), "Renamed");
+	});
+
+	it("publishes the title as a pane-local WezTerm user variable", () => {
+		const originalPlatform = process.platform;
+		process.env.WEZTERM_PANE = "13";
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			setExtensionTerminalTitle("pane Ω");
+
+			expect(native.titles).toEqual(["pane Ω"]);
+			expect(writes).toEqual([`\x1b]1337;SetUserVar=OMP_TITLE=${Buffer.from("pane Ω").toString("base64")}\x07`]);
+		} finally {
+			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+		}
+	});
+
+	it("clears the pane-local WezTerm title during teardown", () => {
+		process.env.WEZTERM_PANE = "13";
+		setExtensionTerminalTitle("finished session");
+		writes.length = 0;
+
+		disposeTerminalTitleState();
+
+		expect(writes).toEqual(["\x1b]1337;SetUserVar=OMP_TITLE=\x07"]);
 	});
 });

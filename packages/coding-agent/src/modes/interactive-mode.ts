@@ -2438,7 +2438,13 @@ export class InteractiveMode implements InteractiveModeContext {
 		});
 		// Forward the postmortem reason so `session_exit` records the real trigger (this runs before the
 		// session's own recorder: postmortem callbacks run in reverse registration order).
-		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => this.#signalTeardown!(reason));
+		this.#cleanupUnsubscribe = postmortem.register("session-teardown", async reason => {
+			try {
+				await this.#signalTeardown!(reason);
+			} finally {
+				disposeTerminalTitleState();
+			}
+		});
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(

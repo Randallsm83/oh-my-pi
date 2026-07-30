@@ -640,6 +640,12 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
 	return sanitizeTerminalTitlePart(baseName);
 }
 
+function publishWezTermTitle(title: string | undefined): void {
+	if (!process.env.WEZTERM_PANE || !process.stdout.isTTY || isTerminalHeadless()) return;
+	const encoded = title ? Buffer.from(title).toString("base64") : "";
+	writeTerminalSequence(`\x1b]1337;SetUserVar=OMP_TITLE=${encoded}\x07`);
+}
+
 /**
  * The sink every title write funnels through, so the teardown latch lives
  * here: a write firing from a delayed callback after
@@ -688,6 +694,7 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 						),
 					);
 				if (latched === lastTerminalTitle) return;
+				publishWezTermTitle(latched);
 				writeTerminalSequence(`\x1b]0;${latched}\x07`);
 				lastTerminalTitle = latched;
 				return;
@@ -695,6 +702,7 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 		}
 		writeTerminalSequence(`\x1b]0;${next}\x07`);
 	}
+	publishWezTermTitle(next);
 	lastTerminalTitle = next;
 }
 
@@ -995,7 +1003,7 @@ function emitTerminalTitle(): void {
 		);
 	// The composed working title is the only write that can fail into an
 	// animated OSC frame: on native failure it re-pins static (`:`), while a
-	// direct `setTerminalTitle` preserves its caller's title verbatim.
+	// direct extension override preserves its caller's title verbatim.
 	const recomposeStaticOnFailure =
 		!native &&
 		terminalTitleRuntime.extensionOverride === undefined &&
@@ -1188,6 +1196,7 @@ export function disposeTerminalTitleState(): void {
 		terminalTitleRuntime.nativeTitleRestored = setWindowsConsoleTitle(initialTitle);
 		terminalTitleRuntime.initialWindowsConsoleTitle = undefined;
 	}
+	publishWezTermTitle(undefined);
 	disposeWindowsConsoleTitleApi();
 	lastTerminalTitle = undefined;
 }

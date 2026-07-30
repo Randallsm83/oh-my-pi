@@ -636,6 +636,29 @@ describe("terminal title runtime", () => {
 		}
 	});
 
+	it("publishes every run-state transition to the pane-local WezTerm variable", () => {
+		const originalPlatform = process.platform;
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			process.env.WEZTERM_PANE = "state-test";
+			setSessionTerminalTitle("stateful-project");
+			writes.length = 0;
+			native.succeeds = false;
+
+			setTerminalTitleState("working");
+			setTerminalTitleState("attention");
+			setTerminalTitleState("idle");
+
+			const prefix = "\x1b]1337;SetUserVar=OMP_TITLE=";
+			const publishedTitles = writes
+				.filter(frame => frame.startsWith(prefix))
+				.map(frame => Buffer.from(frame.slice(prefix.length, -1), "base64").toString());
+			expect(publishedTitles).toEqual(["π : stateful-project", "π ! stateful-project", "π > stateful-project"]);
+		} finally {
+			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+		}
+	});
+
 	it("uses SetConsoleTitleW without an OSC write on Windows", () => {
 		withPlatform("win32", () => {
 			setTerminalTitle("native Ω");
@@ -768,5 +791,29 @@ describe("terminal title runtime", () => {
 			setTerminalTitlePullRequest(undefined);
 		}
 		expectWorkingSeparator(emittedTitles().at(-1), "Renamed");
+	});
+
+	it("publishes the title as a pane-local WezTerm user variable", () => {
+		const originalPlatform = process.platform;
+		process.env.WEZTERM_PANE = "13";
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			setTerminalTitle("pane Ω");
+
+			expect(native.titles).toEqual(["pane Ω"]);
+			expect(writes).toEqual([`\x1b]1337;SetUserVar=OMP_TITLE=${Buffer.from("pane Ω").toString("base64")}\x07`]);
+		} finally {
+			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
+		}
+	});
+
+	it("clears the pane-local WezTerm title during teardown", () => {
+		process.env.WEZTERM_PANE = "13";
+		setTerminalTitle("finished session");
+		writes.length = 0;
+
+		disposeTerminalTitleState();
+
+		expect(writes).toEqual(["\x1b]1337;SetUserVar=OMP_TITLE=\x07"]);
 	});
 });

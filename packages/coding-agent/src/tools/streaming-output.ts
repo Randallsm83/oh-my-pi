@@ -118,6 +118,13 @@ export interface OutputSinkOptions {
 	 * writes still respect the budget. Default 0 = no per-line cap.
 	 */
 	maxColumns?: number;
+	/**
+	 * Keep the SGR sequences the transcript is allowed to replay instead of
+	 * stripping every escape. Only meaningful when the producer was actually
+	 * asked for color (see `bash.color`); with color off there is no SGR to
+	 * keep and this is a no-op.
+	 */
+	keepSgr?: boolean;
 	onChunk?: (chunk: string) => void;
 	/** Minimum ms between onChunk calls. 0 = every chunk (default). */
 	chunkThrottleMs?: number;
@@ -304,6 +311,162 @@ export function truncateTailBytes(data: string | Uint8Array, maxBytes: number): 
  */
 export function truncateHeadBytes(data: string | Uint8Array, maxBytes: number): ByteTruncationResult {
 	return truncateBytesWindowed(data, maxBytes, "head");
+}
+
+const SGR_ESC = "\x1b";
+const SGR_RESET = "\x1b[0m";
+const SGR_SEQUENCE = /\x1b\[([0-9;]*)m/g;
+
+/**
+ * Presentation-only SGR codes: the attributes, their off-counterparts, and the
+ * basic / bright / default color slots. None can move the cursor, conceal text,
+ * or blink. Extended color (`38`/`48`) is validated apart: it carries arguments.
+ *
+ * Real commands mostly use the basic slots (git `31`, GNU ls `01;34`, ripgrep),
+ * so a `38`/`48`-only whitelist would strip nearly all color a shell produces.
+ */
+const SAFE_SGR_CODES: ReadonlySet<number> = new Set([
+	// bold, dim, italic, underline, inverse, strike, overline
+	1, 2, 3, 4, 7, 9, 53,
+	// and their off-counterparts
+	21, 22, 23, 24, 27, 29, 55,
+	// default fg / bg
+	39, 49,
+	// basic fg / bg
+	30, 31, 32, 33, 34, 35, 36, 37, 40, 41, 42, 43, 44, 45, 46, 47,
+	// bright fg / bg
+	90, 91, 92, 93, 94, 95, 96, 97, 100, 101, 102, 103, 104, 105, 106, 107,
+]);
+
+/**
+ * Whether parsed SGR parameters only reset or set safe styles. Extended-color
+ * arguments are consumed with their code, so a channel value is never read as
+ * a code of its own: `38;2;227;148;0` ends in a zero blue channel, not a reset.
+ */
+function isSafeSgr(codes: readonly number[]): boolean {
+	let index = 0;
+	while (index < codes.length) {
+		const code = codes[index++]!;
+		if (code === 0 || SAFE_SGR_CODES.has(code)) continue;
+		if (code !== 38 && code !== 48) return false;
+		const mode = codes[index++];
+		if (mode === 5) {
+			const color = codes[index++];
+			if (color === undefined || color < 0 || color > 255) return false;
+			continue;
+		}
+		if (mode !== 2) return false;
+		for (let channel = 0; channel < 3; channel++) {
+			const color = codes[index++];
+			if (color === undefined || color < 0 || color > 255) return false;
+		}
+	}
+	return true;
+}
+
+/** Index of the last top-level reset in codes {@link isSafeSgr} accepted, or -1. */
+function lastResetIndex(codes: readonly number[]): number {
+	let last = -1;
+	let index = 0;
+	while (index < codes.length) {
+		const code = codes[index++];
+		if (code === 0) last = index - 1;
+		else if (code === 38 || code === 48) index += codes[index] === 5 ? 2 : 4;
+	}
+	return last;
+}
+
+/**
+ * {@link sanitizeText} that keeps the safe SGR subset (`bash.color`). Every
+ * other escape and control is dropped. `ESC[m` and a reset inside a compound
+ * sequence (`0;31`) come out as a standalone `ESC[0m`: the form `Theme.fg`
+ * restores its base color after.
+ */
+export function sanitizeTextKeepingSafeSgr(text: string): string {
+	if (!text.includes(SGR_ESC)) return sanitizeText(text);
+
+	let output = "";
+	let offset = 0;
+	for (const match of text.matchAll(SGR_SEQUENCE)) {
+		const at = match.index ?? 0;
+		output += sanitizeText(text.slice(offset, at));
+		const codes = match[1]!.split(";").map(Number);
+		if (codes.every(Number.isInteger) && isSafeSgr(codes)) {
+			const reset = lastResetIndex(codes);
+			if (reset !== -1) output += SGR_RESET;
+			const styles = reset === -1 ? codes : codes.slice(reset + 1);
+			if (styles.length > 0) output += `\x1b[${styles.join(";")}m`;
+		}
+		offset = at + match[0].length;
+	}
+	return output + sanitizeText(text.slice(offset));
+}
+
+/**
+ * A trailing INCOMPLETE escape sequence: a lone ESC, or a CSI whose final byte
+ * has not arrived yet. A pipe or PTY read can split a sequence anywhere, and
+ * sanitizing half of one eats the ESC while leaving the CSI body behind as
+ * literal text (`[38;2;227;148;0m` in the transcript). The partial tail is held
+ * back and prepended to the next chunk instead.
+ */
+const PARTIAL_ESCAPE = /\x1b(?:\[[0-9;]*)?$/;
+
+/**
+ * Ceiling on the held-back tail, so a never-terminated "escape" cannot pin
+ * memory. Sized past the widest sequence this feature actually produces: a
+ * combined truecolor fg+bg with a leading attribute (delta's default output)
+ * reaches 37 chars at three digits per component.
+ */
+const MAX_PARTIAL_ESCAPE_LENGTH = 48;
+
+/**
+ * Byte length of `text` charging nothing for SGR sequences. A per-line column
+ * budget must count only visible bytes, otherwise a colored line loses real
+ * text that the same plain line would have kept.
+ *
+ * Relies on the sink's SGR-preserving sanitizer having already dropped every
+ * other escape form, so `ESC … m` is the only sequence shape that can appear.
+ */
+function visibleByteLength(text: string): number {
+	if (!text.includes(SGR_ESC)) return Buffer.byteLength(text, "utf-8");
+
+	let bytes = 0;
+	let cursor = 0;
+	while (cursor < text.length) {
+		const esc = text.indexOf(SGR_ESC, cursor);
+		if (esc === -1) return bytes + Buffer.byteLength(text.slice(cursor), "utf-8");
+		bytes += Buffer.byteLength(text.slice(cursor, esc), "utf-8");
+		const end = text.indexOf("m", esc);
+		if (end === -1) return bytes;
+		cursor = end + 1;
+	}
+	return bytes;
+}
+
+/**
+ * Head-truncates to `maxBytes` of VISIBLE bytes, never cutting inside an SGR
+ * sequence — a mid-escape cut would leave the CSI body behind as literal text.
+ * `bytes` counts visible bytes only; the caller emits the closing reset.
+ */
+function truncateVisibleHeadBytes(text: string, maxBytes: number): ByteTruncationResult {
+	if (!text.includes(SGR_ESC)) return truncateHeadBytes(text, maxBytes);
+
+	let kept = "";
+	let visible = 0;
+	let cursor = 0;
+	while (cursor < text.length) {
+		const esc = text.indexOf(SGR_ESC, cursor);
+		const plain = text.slice(cursor, esc === -1 ? text.length : esc);
+		const slice = truncateHeadBytes(plain, maxBytes - visible);
+		kept += slice.text;
+		visible += slice.bytes;
+		if (esc === -1 || slice.bytes < Buffer.byteLength(plain, "utf-8")) break;
+		const end = text.indexOf("m", esc);
+		if (end === -1) break;
+		kept += text.slice(esc, end + 1);
+		cursor = end + 1;
+	}
+	return { text: kept, bytes: visible };
 }
 
 // =============================================================================
@@ -985,6 +1148,13 @@ export class OutputSink {
 	readonly #onChunk?: (chunk: string) => void;
 	readonly #chunkThrottleMs: number;
 	readonly #maxColumns: number;
+	readonly #keepSgr: boolean;
+	/**
+	 * Trailing partial escape sequence carried into the next {@link push}. Never
+	 * flushed on finalize: an escape that never completed has no visible bytes,
+	 * which is exactly what the sanitizer would have dropped anyway.
+	 */
+	#pendingEscape = "";
 
 	// Artifact-on-disk cap. When `#artifactMaxBytes > 0` the file sink owns a
 	// head budget + a rolling tail buffer; once the head is closed, subsequent
@@ -1011,6 +1181,7 @@ export class OutputSink {
 			spillThreshold = DEFAULT_MAX_BYTES,
 			headBytes = 0,
 			maxColumns = 0,
+			keepSgr = false,
 			onChunk,
 			chunkThrottleMs = 0,
 			artifactMaxBytes = ARTIFACT_DEFAULT_MAX_BYTES,
@@ -1021,6 +1192,7 @@ export class OutputSink {
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));
 		this.#maxColumns = Math.max(0, maxColumns);
+		this.#keepSgr = keepSgr;
 		this.#onChunk = onChunk;
 		this.#chunkThrottleMs = chunkThrottleMs;
 		this.#artifactMaxBytes = Math.max(0, artifactMaxBytes);
@@ -1077,10 +1249,21 @@ export class OutputSink {
 	 */
 	push(chunk: string, options?: { inline?: string; emitInline?: boolean }): void {
 		if (this.#finalized) return;
-		chunk = sanitizeWithOptionalSixelPassthrough(chunk, text => sanitizeText(this.#normalizeCarriageReturns(text)));
+		if (this.#pendingEscape) {
+			chunk = this.#pendingEscape + chunk;
+			this.#pendingEscape = "";
+		}
+		const partialEscape = PARTIAL_ESCAPE.exec(chunk);
+		if (partialEscape && partialEscape[0].length <= MAX_PARTIAL_ESCAPE_LENGTH) {
+			this.#pendingEscape = partialEscape[0];
+			chunk = chunk.slice(0, chunk.length - partialEscape[0].length);
+			if (chunk.length === 0) return;
+		}
+		const sanitize = this.#keepSgr ? sanitizeTextKeepingSafeSgr : sanitizeText;
+		chunk = sanitizeWithOptionalSixelPassthrough(chunk, text => sanitize(this.#normalizeCarriageReturns(text)));
 		const inline = options?.inline;
 		const substituted = inline !== undefined;
-		const inlineChunk = inline === undefined ? chunk : sanitizeText(inline);
+		const inlineChunk = inline === undefined ? chunk : sanitize(inline);
 
 		this.#store(chunk, inlineChunk, substituted);
 
@@ -1177,11 +1360,13 @@ export class OutputSink {
 			const segEnd = nlIdx === -1 ? chunk.length : nlIdx;
 			if (segEnd > cursor) {
 				const segment = chunk.substring(cursor, segEnd);
+				// SGR sequences are invisible, so a colored line must not be charged
+				// for them — otherwise it loses real text a plain line would keep.
+				const segBytes = this.#keepSgr ? visibleByteLength(segment) : Buffer.byteLength(segment, "utf-8");
 				if (this.#columnEllipsisAdded) {
 					// Past the cap; drop until newline.
-					this.#columnDroppedBytes += Buffer.byteLength(segment, "utf-8");
+					this.#columnDroppedBytes += segBytes;
 				} else {
-					const segBytes = Buffer.byteLength(segment, "utf-8");
 					const remaining = max - this.#currentLineBytes;
 					if (segBytes <= remaining) {
 						parts.push(segment);
@@ -1194,11 +1379,16 @@ export class OutputSink {
 						let kept = "";
 						let keptBytes = 0;
 						if (headRoom > 0) {
-							const sliced = truncateHeadBytes(segment, headRoom);
+							const sliced = this.#keepSgr
+								? truncateVisibleHeadBytes(segment, headRoom)
+								: truncateHeadBytes(segment, headRoom);
 							kept = sliced.text;
 							keptBytes = sliced.bytes;
 							parts.push(kept);
 						}
+						// Close whatever style the kept prefix opened so a truncated color
+						// cannot bleed across the ellipsis into the rest of the line.
+						if (this.#keepSgr) parts.push(SGR_RESET);
 						parts.push(ELLIPSIS);
 						this.#columnDroppedBytes += segBytes - keptBytes;
 						this.#columnTruncatedLines++;

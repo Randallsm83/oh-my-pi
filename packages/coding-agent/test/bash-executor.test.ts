@@ -207,6 +207,12 @@ describe("executeBash", () => {
 		expect(result.trace?.status).toBe(0);
 	});
 
+	it("ends piped input and here-strings for a child that polls its stdin", async () => {
+		const read = `${shellQuote(process.execPath)} -e 'process.stdout.write(await Bun.stdin.text())'`;
+		expect(await run(`printf hi | ${read}`)).toMatchObject({ exitCode: 0, output: "hi" });
+		expect((await run(`${read} <<< hi`)).output.trim()).toBe("hi");
+	});
+
 	it("keeps live replay frames exact and independent across coalesced output and journal eviction", async () => {
 		const releases = ["one", "two", "three"].map(name => path.join(tempDir, name));
 		const first = `printf first; ${awaitRelease(releases[0]!)}; printf second; ${awaitRelease(releases[1]!)}`;

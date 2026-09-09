@@ -752,7 +752,7 @@ impl ReadAhead for Bridge {
 	}
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod feed_tests {
 	use std::{io::Read, thread};
 

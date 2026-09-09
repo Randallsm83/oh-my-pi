@@ -273,11 +273,16 @@ mod imp {
 				let path = format!("/proc/self/fd/{}", read.as_raw_fd()).into();
 				return Ok((pipe, Self { read, reader: None, path, fifo: false }));
 			}
-			Self::fifo(&std::env::temp_dir()).or_else(|_| {
-				// Nowhere to put one: the children keep what is in the pipe.
-				let (pipe, read) = pipe(true)?;
-				Ok((pipe, Self { read, reader: None, path: PathBuf::new(), fifo: false }))
-			})
+			// macOS never reports a FIFO's end of input to kqueue: a child that
+			// waits there, as Node and Bun do, would hang.
+			if !cfg!(target_os = "macos")
+				&& let Ok(channel) = Self::fifo(&std::env::temp_dir())
+			{
+				return Ok(channel);
+			}
+			// No FIFO: the children keep what is in the pipe.
+			let (pipe, read) = pipe(true)?;
+			Ok((pipe, Self { read, reader: None, path: PathBuf::new(), fifo: false }))
 		}
 
 		/// A channel over a new FIFO in `dir`.

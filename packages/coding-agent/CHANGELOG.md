@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `bash.userShell` to run model-issued shell commands with the configured user shell, aliases, and functions.
+- Added `bash.color` to preserve command colors in shell output.
+
+### Fixed
+
+- Published pane-local agent status to WezTerm, with static working indicators on Windows, and cleared it when OMP exits.
+- Preserved split escape sequences and visible-text limits in colored shell output.
+- Interactive PTY commands now identify themselves to agent-aware shell startup configuration.
+- User `!` commands accept keyboard input, repaint promptly, and remain open without the model tool deadline while interactive input is available.
+- Preserved SIXEL images in tool-result fallback output.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

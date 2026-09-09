@@ -846,11 +846,12 @@ export const TERMINAL_TITLE_SPINNER_STYLES: Record<TerminalTitleSpinnerStyle, re
 	line: ["-", "\\", "|", "/"],
 };
 
-/** WSL (ConPTY cost) and VS Code (each title change redraws the tab list, dropping close clicks) keep the working title static (`:`). */
+/** WSL (ConPTY cost), VS Code (each title change redraws the tab list, dropping close clicks) and Windows WezTerm (pane variables cross ConPTY) keep the working title static (`:`). */
 const isStaticTitleHost = (
 	platform: NodeJS.Platform = process.platform,
 	env: NodeJS.ProcessEnv = $env as NodeJS.ProcessEnv,
-): boolean => isWsl(platform, env) || detectTerminalId(env) === "vscode";
+): boolean =>
+	isWsl(platform, env) || detectTerminalId(env) === "vscode" || (platform === "win32" && !!env.WEZTERM_PANE);
 const STATIC_TITLE_WORKING_SEPARATOR = ":";
 /** The user's turn: the title reads like a shell prompt awaiting input. */
 const TITLE_IDLE_SEPARATOR = ">";
@@ -1043,7 +1044,7 @@ function startTerminalTitleSpinner(): void {
 
 /**
  * Reflect the agent run state in the terminal title's separator: `working`
- * animates (static `:` under WSL and VS Code), `idle` shows `>` (your turn), and
+ * animates (static `:` under WSL, VS Code and Windows WezTerm), `idle` shows `>` (your turn), and
  * `attention` shows `!` (agent blocked on you). Gated off by `tui.titleState`.
  */
 export function setTerminalTitleState(state: TerminalTitleState): void {

@@ -97,8 +97,8 @@ describe("disposeTerminalTitleState", () => {
 	let prevHeadless = false;
 	let ttyDescriptor: PropertyDescriptor | undefined;
 	let windowsTitleMock: WindowsConsoleTitleMock;
-	// WSL and VS Code keep the working title static; hide the host's markers so the spinner ticks.
-	const wslEnvKeys = ["WSL_DISTRO_NAME", "WSL_INTEROP", "TERM_PROGRAM", "VSCODE_PID"] as const;
+	// WSL, VS Code and Windows WezTerm keep the working title static; hide the host's markers so the spinner ticks.
+	const wslEnvKeys = ["WSL_DISTRO_NAME", "WSL_INTEROP", "TERM_PROGRAM", "VSCODE_PID", "WEZTERM_PANE"] as const;
 	let savedWslEnv: Record<string, string | undefined> = {};
 
 	/** Titles observed through either sink (OSC writes plus the native title mock). */

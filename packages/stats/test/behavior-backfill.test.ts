@@ -130,12 +130,12 @@ describe("behavior backfill", () => {
 		await syncAllSessions({ workers: 1 });
 		const rows = (await initDb())
 			.query<{ key: string; value: string }, []>(
-				"SELECT key, value FROM meta WHERE key IN ('user_messages_v10', 'tool_calls_v3', 'premium_requests_priority_v2') ORDER BY key",
+				"SELECT key, value FROM meta WHERE key IN ('user_messages_v10', 'tool_calls_v4', 'premium_requests_priority_v2') ORDER BY key",
 			)
 			.all();
 		expect(rows).toEqual([
 			{ key: "premium_requests_priority_v2", value: "complete" },
-			{ key: "tool_calls_v3", value: "complete" },
+			{ key: "tool_calls_v4", value: "complete" },
 			{ key: "user_messages_v10", value: "complete" },
 		]);
 	});

@@ -110,6 +110,10 @@ export function isAdvisorInterruptImmuneTurnActive(opts: {
  *   auto-resume anything, so it is delivered live. Parking it during an active
  *   run instead strands it (it never reaches the running agent) and the withheld
  *   notes dump as one burst at the next user prompt — the bug this guards.
+ * - Non-blocker advice from a review of an in-progress primary turn rides the
+ *   non-interrupting aside queue while the loop is running, so it lands at the
+ *   agent's next tool step instead of interrupting partial work. Once the loop
+ *   has stopped, it takes the normal idle route. A `blocker` still steers.
  * - During the post-interrupt immune-turn window, further non-blocker notes are
  *   downgraded to asides (preserved when idle on a terminal answer). A `blocker`
  *   is exempt: it means the agent handed off broken or unexercised work, so it
@@ -124,6 +128,7 @@ export function resolveAdvisorDeliveryChannel(opts: {
 	aborting: boolean;
 	terminalAnswerNoQueuedWork?: boolean;
 	interruptImmuneTurnActive?: boolean;
+	inProgress?: boolean;
 	preserveOnly?: boolean;
 }): AdvisorDeliveryChannel {
 	if (opts.preserveOnly && !opts.streaming) return "preserve";
@@ -133,6 +138,7 @@ export function resolveAdvisorDeliveryChannel(opts: {
 	} else if (!isInterruptingSeverity(opts.severity)) return "aside";
 	if (opts.autoResumeSuppressed && (opts.aborting || !opts.streaming)) return "preserve";
 	if (opts.interruptImmuneTurnActive && opts.severity !== "blocker") return terminalIdle ? "preserve" : "aside";
+	if (opts.inProgress && opts.streaming && opts.severity !== "blocker") return "aside";
 	return "steer";
 }
 

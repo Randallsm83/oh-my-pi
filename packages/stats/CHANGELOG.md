@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed tool-usage stats counting calls to mounted `xd://` tools (MCP servers, plugin tools, memory devices) as `write`; existing history is re-attributed on the next sync.
+
 ## [19.4.1] - 2026-12-01
 
 ### Fixed

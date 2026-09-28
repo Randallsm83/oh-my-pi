@@ -396,6 +396,8 @@ interface ActiveAdvisor {
 	 * own budget. Reset with {@link providerWaitRetries}.
 	 */
 	credentialSwitches: { provider: string; count: number } | undefined;
+	/** Whether the advisor's current update reviews an in-progress primary turn; read when routing its advisories. */
+	reviewingInProgressTurn: boolean;
 	signature: string;
 }
 /** First index whose provider usage may anchor the advisor's context estimate. */
@@ -672,9 +674,8 @@ export class SessionAdvisors {
 	/**
 	 * True while a terminal-boundary {@link onPrimaryTurnEnd} callback runs
 	 * (deferred flush + catch-up wait). The agent loop still reports
-	 * `isStreaming` during this window; #routeAdvice uses the flag to preserve
-	 * non-blocker notes as cards instead of steering a fresh turn against
-	 * completed work.
+	 * `isStreaming` during this window; #routeAdvice buffers notes so the merged
+	 * delivery applies the terminal continuation threshold once.
 	 */
 	#advisorTerminalBoundaryOpen = false;
 	/** Named advisors the primary is parked on at a turn boundary; undefined when it is not parked. */
@@ -727,8 +728,7 @@ export class SessionAdvisors {
 		this.#advisorPrimaryTurnsCompleted++;
 		// Marks the terminal-boundary window (flush + catch-up wait) for
 		// #routeAdvice: the loop still reports isStreaming here, but the turn IS
-		// final, so non-blocker notes must preserve instead of steering a fresh
-		// turn against completed work.
+		// final, so the merged delivery must use the terminal continuation policy.
 		this.#advisorTerminalBoundaryOpen = !this.#advisorPrimaryWillContinue;
 		try {
 			this.#retuneAutoThinkingAdvisors();
@@ -743,7 +743,11 @@ export class SessionAdvisors {
 				// Flush notes deferred during tool-loop steps at every terminal boundary.
 				// Delivery never pauses: advice already produced against work the
 				// reviewers saw still reaches the primary during an advisor continuation.
-				for (const advisor of this.#advisors) advisor.adviseTool.flushDeferredNotes();
+				for (const advisor of this.#advisors) {
+					advisor.adviseTool.flushDeferredNotes();
+					// The run is over: later advisories no longer review an in-progress turn.
+					advisor.reviewingInProgressTurn = false;
+				}
 			}
 			// A boundary of a continuation the advisor itself started is captured but
 			// never schedules a review: the next genuinely started boundary reviews it.
@@ -1179,6 +1183,7 @@ export class SessionAdvisors {
 			a.resetToolState?.();
 			a.eligibleUpdates = 0;
 			a.reviewOwed = false;
+			a.reviewingInProgressTurn = false;
 			this.#attachAdvisorRecorderFeed(a);
 		}
 		this.#advisorPrimaryTurnsCompleted = 0;
@@ -1788,16 +1793,13 @@ export class SessionAdvisors {
 				getModelIdentity: () => formatModelString(advisorRef.agent.state.model),
 				beginAdvisorUpdate: inProgress => {
 					advisorRef.recorder.beginTurn();
-					// Flushes the deferred backlog on the in-progress→completed
-					// transition (notes already cleared admission when reserved) and
-					// resets the guard's per-update budget for this prompt's live
-					// notes — both owned by the tool now. A queued WIP review may
-					// start after a terminal boundary flushed deferred notes; do not
-					// re-arm in-progress deferral.
-					advisorRef.adviseTool.beginUpdate(
-						inProgress && this.#advisorPrimaryWillContinue,
-						advisorRef.pendingCoveredTurn,
-					);
+					// Mid-run advice is delivered at the agent's next tool step rather
+					// than deferred to the end of the run: the tool never defers (its
+					// backlog stays empty), and routing reads the in-progress flag here.
+					// A queued WIP review may start after a terminal boundary; do not
+					// re-arm in-progress routing.
+					advisorRef.reviewingInProgressTurn = inProgress && this.#advisorPrimaryWillContinue;
+					advisorRef.adviseTool.beginUpdate(false, advisorRef.pendingCoveredTurn);
 				},
 				onTurnError: (error, failedMessages, signal) =>
 					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
@@ -1876,6 +1878,7 @@ export class SessionAdvisors {
 				retryFallbackPendingSuccess: false,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
+				reviewingInProgressTurn: false,
 				signature,
 			};
 			this.#refreshAdvisorProviderIdentity(advisorRef);
@@ -1892,18 +1895,29 @@ export class SessionAdvisors {
 		// carries its own `advisor` name).
 		if (this.#advisors.length > 0 && !this.#advisorYieldQueueUnsubscribe) {
 			this.#advisorYieldQueueUnsubscribe = this.#host.yieldQueue.register<AdvisorNote>("advisor", {
-				build: entries =>
-					entries.length === 0
-						? null
-						: ({
-								role: "custom",
-								customType: "advisor",
-								display: true,
-								attribution: "agent",
-								timestamp: Date.now(),
-								content: formatAdvisorBatchContent(entries),
-								details: { notes: entries } satisfies AdvisorMessageDetails,
-							} satisfies CustomMessage),
+				build: entries => {
+					if (entries.length === 0) return null;
+					const card: CustomMessage = {
+						role: "custom",
+						customType: "advisor",
+						display: true,
+						attribution: "agent",
+						timestamp: Date.now(),
+						content: formatAdvisorBatchContent(entries),
+						details: { notes: entries } satisfies AdvisorMessageDetails,
+					};
+					// Re-evaluate at injection: working turns (including pause_turn)
+					// consume asides normally; finished work uses the same threshold,
+					// continuation latch, and preservation gates as directly routed notes.
+					if (this.#terminalUnwindActive && this.#hasTerminalTextAnswerWithoutQueuedWork()) {
+						if (entries.some(note => this.#continuesFinishedRun(note.severity)) && this.#prepareAdvisorSteer()) {
+							return card;
+						}
+						this.#host.preserveAdvisorCard(card);
+						return null;
+					}
+					return card;
+				},
 				skipIdleFlush: true,
 			});
 		}
@@ -1923,14 +1937,12 @@ export class SessionAdvisors {
 	/**
 	 * Route one accepted advice note from `advisor` to the primary. Concern and
 	 * blocker interrupt the running agent through the steering channel; a plain nit
-	 * rides the non-interrupting YieldQueue aside during streaming. After a terminal
-	 * text answer with no queued work, a note below `advisor.continueSeverity` is
-	 * preserved as a visible advisor card, while one at or above it wakes the
-	 * primary for one continuation. After a deliberate user interrupt auto-resume is
-	 * suppressed while idle/unwinding (the note becomes a preserved card re-entering
-	 * on resume); a live-streaming turn is steered in directly. Never re-runs
-	 * admission — the note cleared the emission guard inside AdviseTool when it was
-	 * emitted, so a deferred flush replays the backlog without re-filtering.
+	 * and a concern reviewing an in-progress turn ride the non-interrupting aside
+	 * queue during streaming. After a terminal text answer with no queued work, a
+	 * note below `advisor.continueSeverity` is preserved as a visible advisor card,
+	 * while one at or above it wakes the primary for one continuation. After a
+	 * deliberate user interrupt auto-resume is suppressed while idle/unwinding;
+	 * a live-streaming turn is steered in directly. Never re-runs admission.
 	 */
 	#routeAdvice(advisor: ActiveAdvisor, note: string, severity?: AdvisorSeverity, turn?: number): void {
 		// The implicit single ("default") advisor stamps no source name, so its
@@ -1981,6 +1993,7 @@ export class SessionAdvisors {
 			aborting: this.#host.abortInProgress(),
 			terminalAnswerNoQueuedWork,
 			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
+			inProgress: advisor.reviewingInProgressTurn,
 		});
 		if (channel === "aside") {
 			this.#host.yieldQueue.enqueue("advisor", { note, severity, advisor: source });
@@ -2051,6 +2064,28 @@ export class SessionAdvisors {
 		return channel === "steer";
 	}
 
+	/** Apply shared continuation gates and arm delivery state only for advice that will reach the primary. */
+	#prepareAdvisorSteer(producer?: ActiveAdvisor): boolean {
+		// Plan mode stays user-driven; an idle ACP client may also refuse new turns.
+		const planModePreservesAdvice = this.#host.planModeState()?.enabled === true;
+		const cannotAutoTrigger =
+			!this.#host.agent.state.isStreaming && this.#host.clientBridge()?.deferAgentInitiatedTurns === true;
+		if (planModePreservesAdvice || cannotAutoTrigger) return false;
+		// A merely preserved card must never arm the post-interrupt cooldown.
+		this.#recordAdvisorInterruptDelivered();
+		// Queue-built terminal asides continue just like steers, without a second
+		// sendCustomMessage delivery. The continuation revises the reviewed work, so
+		// it supersedes every review of that work still running or queued; each
+		// advisor that lost one reviews at the continuation's end instead.
+		if (!this.#host.agent.state.isStreaming || this.#terminalUnwindActive) {
+			this.#advisorContinuation = { userMessage: lastPrimaryUserMessage(this.#host.agent.state.messages) };
+			for (const advisor of this.#advisors) {
+				if (advisor.runtime.supersede(advisor === producer)) advisor.reviewOwed = true;
+			}
+		}
+		return true;
+	}
+
 	/**
 	 * Deliver one advisor batch as a steer, or as a visible card when steering
 	 * is technically impossible. A steered batch only continues the run when the
@@ -2063,37 +2098,14 @@ export class SessionAdvisors {
 	 */
 	#deliverAdvisorBatch(notes: AdvisorNote[], content: string, steer: boolean, producer?: ActiveAdvisor): void {
 		const details = { notes } satisfies AdvisorMessageDetails;
-		if (steer) {
-			// Plan mode preserves would-be-steering advice as a visible card:
-			// only user-driven turns converge on ask/resolve.
-			const planModePreservesAdvice = this.#host.planModeState()?.enabled === true;
-			const cannotAutoTrigger =
-				!this.#host.agent.state.isStreaming && this.#host.clientBridge()?.deferAgentInitiatedTurns === true;
-			if (!planModePreservesAdvice && !cannotAutoTrigger) {
-				// Arm the post-interrupt immune window only now that a turn is actually
-				// being steered/triggered. A merely preserved card never interrupts, so
-				// arming earlier would downgrade the next `advisor.immuneTurns` worth of
-				// real concerns/blockers to skip-idle-flush asides (#5628 review).
-				this.#recordAdvisorInterruptDelivered();
-				// A steer into a run still working only redirects it; one delivered
-				// while idle or past a terminal boundary starts a continuation that
-				// revises the reviewed work. It supersedes every review of that work
-				// still running or queued, so none can re-raise what is being fixed;
-				// each advisor that lost one reviews at the continuation's end instead.
-				if (!this.#host.agent.state.isStreaming || this.#terminalUnwindActive) {
-					this.#advisorContinuation = { userMessage: lastPrimaryUserMessage(this.#host.agent.state.messages) };
-					for (const advisor of this.#advisors) {
-						if (advisor.runtime.supersede(advisor === producer)) advisor.reviewOwed = true;
-					}
-				}
-				void this.#host
-					.sendCustomMessage(
-						{ customType: "advisor", content, display: true, attribution: "agent", details },
-						{ deliverAs: "steer", triggerTurn: true },
-					)
-					.catch(err => logger.debug("advisor delivery failed", { err: String(err) }));
-				return;
-			}
+		if (steer && this.#prepareAdvisorSteer(producer)) {
+			void this.#host
+				.sendCustomMessage(
+					{ customType: "advisor", content, display: true, attribution: "agent", details },
+					{ deliverAs: "steer", triggerTurn: true },
+				)
+				.catch(err => logger.debug("advisor delivery failed", { err: String(err) }));
+			return;
 		}
 		this.#host.preserveAdvisorCard({
 			role: "custom",

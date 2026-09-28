@@ -5,6 +5,7 @@ import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-m
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { isAdvisorCard } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createTestRegistry, disposeTestSessions, onDispose, sonnet } from "./helpers/t-agent-session-7";
 
@@ -82,27 +83,49 @@ function advisorSession(options: AdvisorSessionOptions) {
 	return { session, agent, advise, contexts, advisorMock, adviceAccepted: adviceAccepted.promise };
 }
 
+/** How often `needle` occurs in each primary request, in call order. */
+const perRequest = (contexts: string[], needle: string) => contexts.map(context => context.split(needle).length - 1);
+
+/** Text of every advisor card in the primary transcript, without the `details` copy of its notes. */
+const cardText = (agent: Agent) =>
+	agent.state.messages
+		.filter(isAdvisorCard)
+		.map(card => JSON.stringify(card.content))
+		.join("\n");
+
 type Severity = "nit" | "concern" | "blocker";
-/** [late terminal severity, settings, live severity during the same-run continuation (none: no continuation), stop it] */
-type Case = [Severity, Record<string, unknown>, Severity | undefined, boolean];
+/**
+ * [late terminal severity, settings, live severity during the same-run continuation (none: no continuation), stop it,
+ * the continuation consumes the live advice]. Unless stopped, it does when the advice steers (a blocker; a concern
+ * outside the cooldown the late steer started) or, queued as an aside, would itself wake a finished run (it meets
+ * advisor.continueSeverity outside that cooldown). Otherwise the advice stays a card until the next user message.
+ */
+type Case = [Severity, Record<string, unknown>, Severity | undefined, boolean, boolean];
+const noCooldown = { "advisor.immuneTurns": 0 };
 const cases: Case[] = [
-	["concern", { "advisor.continueSeverity": "blocker" }, undefined, false],
-	["nit", {}, undefined, false],
-	["concern", {}, "nit", false],
-	...[{}, { "advisor.immuneTurns": 0 }].flatMap(settings =>
-		(["concern", "nit", "blocker"] as const).map((live): Case => ["blocker", settings, live, false]),
-	),
-	["blocker", {}, "concern", true],
+	["concern", { "advisor.continueSeverity": "blocker" }, undefined, false, false],
+	["nit", {}, undefined, false, false],
+	["concern", {}, "nit", false, false],
+	["blocker", {}, "concern", false, false],
+	["blocker", {}, "nit", false, false],
+	["blocker", {}, "blocker", false, true],
+	["blocker", noCooldown, "concern", false, true],
+	["blocker", noCooldown, "nit", false, false],
+	["blocker", noCooldown, "blocker", false, true],
+	["blocker", { ...noCooldown, "advisor.continueSeverity": "nit" }, "nit", false, true],
+	["blocker", {}, "concern", true, false],
 ];
 
-it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async (severity, settings, live, stop) => {
-	const terminalCalls = live === undefined ? 2 : stop ? 3 : 4;
+const title = "routes late %s advice (%j), then live %p advice, stop %p, consumed by that run %p";
+it.each(cases)(title, async (severity, settings, live, stop, sameRun) => {
+	const terminalCalls = live === undefined ? 2 : sameRun ? 4 : 3;
 	const marker = `LIVE_${live}_MARKER`;
 	const review = hold({
 		content: [{ type: "toolCall", id: "late-1", name: "advise", arguments: { note: "LATE", severity } }],
 	});
 	const continuationCall = hold({ content: ["continuation answer"] });
-	const nextCall = hold({ content: ["next answer"] });
+	// The next run takes a tool step, so advice queued during its first request has a step to land at.
+	const nextCall = hold({ content: [{ type: "toolCall", id: "next-step", name: "step", arguments: {} }] });
 	const { session, agent, advise, contexts, adviceAccepted } = advisorSession({
 		settings,
 		primary: {
@@ -110,7 +133,7 @@ it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async
 				{ content: [{ type: "toolCall", id: "step-1", name: "step", arguments: {} }] },
 				{ content: ["terminal answer"] },
 				...(live ? [continuationCall.respond] : []),
-				...(live && !stop ? [{ content: ["continuation answer"] }] : []),
+				...(sameRun ? [{ content: ["continuation answer"] }] : []),
 				nextCall.respond,
 			],
 			handler: { content: ["next answer"] },
@@ -139,6 +162,8 @@ it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async
 			await aborted;
 		}
 		await advise.execute("live-continuation", { note: marker, severity: live });
+		// A repeat is suppressed, not queued or carded a second time.
+		await advise.execute("duplicate-continuation", { note: marker, severity: live });
 		continuationCall.release();
 	}
 	await run;
@@ -146,9 +171,9 @@ it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async
 	expect(agentStarts).toBe(1);
 	const advisorMessages = session.getAdvisorAgent()!.state.messages;
 	expect(advisorMessages.map(m => m.role === "toolResult" && m.toolCallId)).toContain("late-1");
-	// Live continuation advice rides in exactly the request after the one it arrived during.
+	// Live continuation advice the run consumes rides in exactly the request after the one it arrived during.
 	const markerCounts = contexts().map(context => context.split(marker).length - 1);
-	expect(markerCounts).toEqual(live && !stop ? [0, 0, 0, 1] : Array(terminalCalls).fill(0));
+	expect(markerCounts).toEqual(sameRun ? [0, 0, 0, 1] : Array(terminalCalls).fill(0));
 	if (!live) {
 		const cards = agent.state.messages.filter(m => m.role === "custom" && m.customType === "advisor");
 		expect(cards.map(card => JSON.stringify(card))).toEqual([expect.stringContaining("LATE")]);
@@ -165,6 +190,14 @@ it.each(cases)("routes late %s advice (%j), then live %p advice, stop %p", async
 	expect(extra).toHaveLength(0);
 	expect(adviceContext.split("live next-turn concern")).toHaveLength(2);
 	if (stop) expect(nextContext.split(marker)).toHaveLength(2);
+	// Each note reaches the primary once: LATE from the request after the terminal answer on, the live note from
+	// the request that consumed it or, kept as a card, from the next user message.
+	const requests = contexts();
+	expect(perRequest(requests, "LATE")).toEqual([0, 0, ...Array(requests.length - 2).fill(1)]);
+	if (live) {
+		expect(perRequest(requests, marker)).toEqual([0, 0, 0, ...Array(requests.length - 3).fill(1)]);
+		expect(cardText(agent).split(marker)).toHaveLength(2);
+	}
 });
 
 // Regression: a qualifying `nit` that lands after the boundary window closed, while the loop still
@@ -186,3 +219,53 @@ it("continues once on a late nit at advisor.continueSeverity=nit without re-revi
 	// Only the user-started turn is reviewed; the advisor-started continuation is not.
 	expect(advisorMock.calls.filter(call => call.context.messages.at(-1)?.role === "user")).toHaveLength(1);
 });
+
+// Advice still queued as an aside when a turn ends. A working pause consumes it like any step; a final answer
+// re-applies advisor.continueSeverity to the batch: one latched continuation, or one card for the next user message.
+it.each([
+	["final", "concern", {}, true],
+	["final", "concern", { "advisor.continueSeverity": "blocker" }, false],
+	["final", "nit", { "advisor.continueSeverity": "nit" }, true],
+	["final", "nit", {}, false],
+	["pause_turn", "nit", { "advisor.continueSeverity": "blocker" }, true],
+] as const)(
+	"at a %s boundary, queued %s advice (%j) is consumed by that run: %p",
+	async (boundary, severity, settings, consumes) => {
+		const notes = ["QUEUED_THRESHOLD_NOTE", "QUEUED_COMPANION_NOTE"] as const;
+		const first = hold(
+			boundary === "final"
+				? { content: ["terminal answer"] }
+				: { content: ["still working"], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+		);
+		const { session, agent, contexts, advisorMock } = advisorSession({
+			settings,
+			primary: { responses: [first.respond], handler: { content: ["finished"] } },
+			advisor: { handler: { content: ["advisor quiet"] } },
+			onTerminalTurnEnd: async () => {},
+		});
+
+		const run = session.prompt("finish this task");
+		await first.reached;
+		// Straight into the aside queue: its consumer decides at the boundary, whichever route queued the notes.
+		session.yieldQueue.enqueue("advisor", { note: notes[0], severity });
+		session.yieldQueue.enqueue("advisor", { note: notes[1], severity: "nit" });
+		first.release();
+		await run;
+		await session.waitForIdle();
+		expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
+
+		expect(contexts()).toHaveLength(consumes ? 2 : 1);
+		// Consumed or kept, both notes are on a visible card once the run ends.
+		for (const note of notes) expect(cardText(agent).split(note)).toHaveLength(2);
+		if (boundary === "final") {
+			// A continuation the queue starts is captured, never reviewed.
+			expect(advisorMock.calls.filter(call => call.context.messages.at(-1)?.role === "user")).toHaveLength(1);
+		}
+
+		await session.prompt("QUEUED_NEXT_USER");
+		await session.waitForIdle();
+		// The agent reads each note once: in the request that consumed it, else first with the next user message.
+		for (const note of notes) expect(perRequest(contexts(), note)).toEqual(consumes ? [0, 1, 1] : [0, 1]);
+		expect(agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
+	},
+);

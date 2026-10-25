@@ -567,6 +567,47 @@ describe("executeBash", () => {
 		},
 	);
 
+	// The git guard is a builtin of the embedded shell: a command handed to an external user shell would bypass it.
+	it("rejects guarded external user-shell commands before they execute, keeping cd in-process", async () => {
+		// Bun stands in for a non-bash user shell on every platform.
+		pinShell(process.execPath, { HOME: tempDir }, ["-e"]);
+		const marker = path.join(tempDir, "user-shell-ran");
+		const command = `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "ran"); process.stdout.write("user-shell-ok");`;
+		const options = { sessionKey: crypto.randomUUID(), useUserShell: true };
+
+		const unguarded = await run(command, { ...options, gitGuard: false });
+		expect(unguarded).toMatchObject({ exitCode: 0, output: "user-shell-ok" });
+		expect(fs.readFileSync(marker, "utf8")).toBe("ran");
+		fs.unlinkSync(marker);
+		await expect(run(command, { ...options, gitGuard: true })).rejects.toThrow(/bash\.gitGuard.*bash\.userShell/);
+		expect(fs.existsSync(marker)).toBe(false);
+
+		// A bare `cd` never leaves the embedded shell, so the guard has nothing to refuse.
+		const childDir = path.join(tempDir, "child");
+		fs.mkdirSync(childDir);
+		const moved = await run("cd child", { ...options, gitGuard: true });
+		expect(moved).toMatchObject({ exitCode: 0, workingDir: childDir });
+	});
+
+	it("rejects guarded user-shell PTY commands before they execute", async () => {
+		fs.writeFileSync(path.join(tempDir, ".zshrc"), "");
+		// The refusal comes before any spawn, so only the unguarded control needs a real zsh on a PTY.
+		pinShell(zshPath ?? "/bin/zsh", zshEnv(tempDir));
+		const marker = path.join(tempDir, "user-shell-pty-ran");
+		const command = `[ -t 1 ] && printf 'user-shell-pty-ok'; printf ran > ${shellQuote(marker)}`;
+		const options = { timeout: 15000, useUserShell: true, pty: { cols: 80, rows: 24, onChunk: () => {} } };
+
+		if (pty && zshPath) {
+			const unguarded = await run(command, { ...options, gitGuard: false });
+			expect(unguarded.exitCode).toBe(0);
+			expect(unguarded.output).toContain("user-shell-pty-ok");
+			expect(fs.readFileSync(marker, "utf8")).toBe("ran");
+			fs.unlinkSync(marker);
+		}
+		await expect(run(command, { ...options, gitGuard: true })).rejects.toThrow(/bash\.gitGuard.*bash\.userShell/);
+		expect(fs.existsSync(marker)).toBe(false);
+	});
+
 	itUnix("returns a real PID for background external commands", async () => {
 		// Redirected so the job does not hold the output pipe open.
 		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`);

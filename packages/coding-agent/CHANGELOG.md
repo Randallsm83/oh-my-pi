@@ -6,6 +6,8 @@
 
 - Added `bash.userShell` to run model-issued shell commands with the configured user shell, aliases, and functions.
 - Added `bash.color` to preserve command colors in shell output.
+- Added `excludePathPrefixes` to path-scoped arrays, including `skills.ignoredSkills` and `ttsr.disabledRules`, so skill and rule exclusions follow working-directory changes without launcher-specific configuration.
+  Existing sessions must be relaunched into the rebuilt binary before reading the new scoped skill/rule arrays; older in-process workers do not support these settings.
 
 ### Changed
 
@@ -21,7 +23,6 @@
 - User `!` commands accept keyboard input, repaint promptly, and remain open without the model tool deadline while interactive input is available.
 - A running user `!` command now owns the keyboard: Esc, pastes, and shortcuts such as Ctrl+T/Ctrl+R/Ctrl+O reach the program instead of omp, Ctrl+] cancels the run, and the keyboard returns to the command after a dialog closes.
 - Pasting into a user `!` command that did not request bracketed paste (such as a `sudo` password prompt) no longer sends stray `ESC[200~` markers.
-- Preserved SIXEL images in tool-result fallback output.
 - `git worktree add` in bash no longer fails with `command not found` for the omp executable when the shell is zsh on Windows.
 
 ## [19.5.1] - 2026-12-11

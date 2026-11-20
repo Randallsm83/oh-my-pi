@@ -198,6 +198,11 @@ export class PtyReplay {
 		return this.#terminal?.modes.applicationCursorKeysMode ?? false;
 	}
 
+	/** Whether the program asked for bracketed pastes (`DECSET 2004`). */
+	bracketedPaste(): boolean {
+		return this.#terminal?.modes.bracketedPasteMode ?? false;
+	}
+
 	dispose(): void {
 		this.#disposed = true;
 		this.#terminal?.dispose();

@@ -269,23 +269,26 @@ describe("bash shortcut command", () => {
 			pressed.dialog = press({ type: "key", key: key("n", "n", "n") });
 			pressed.dialogPaste = press({ type: "paste", paste: { text: "dialog only" } });
 			focused = field;
+			pressed.afterDialog = press({ type: "key", key: key("z", "z", "z") });
 			return bashResult(undefined, { output: "ANSWER=y" });
 		});
 
 		await run("read -k 1 answer");
 		expect(passthrough).toBe(false);
-		expect(written).toEqual(["y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
+		expect(written).toEqual(["y", "\x0f", "a\nβ\tc", "\r", "\x1b", "z"]);
 		expect(globalExpansions).toBe(0);
-		// Esc stays the cancel key; mouse reports and focused dialogs keep their input.
+		// Esc goes to the program although it is the app's interrupt key; mouse reports and
+		// focused dialogs keep their input, and the command gets the keys back once the dialog closes.
 		expect(pressed).toEqual({
 			answer: true,
 			nanoWrite: true,
 			paste: true,
 			enter: true,
-			escape: false,
+			escape: true,
 			mouse: false,
 			dialog: false,
 			dialogPaste: false,
+			afterDialog: true,
 		});
 		// After exit the global Ctrl+O shortcut works again.
 		expect(press({ type: "key", key: ctrlO })).toBe(false);
@@ -294,6 +297,48 @@ describe("bash shortcut command", () => {
 		// A native start notification queued behind completion must not reclaim the composer.
 		onStdin?.(data => written.push(data));
 		expect(passthrough).toBe(false);
+		expect(interceptors).toHaveLength(0);
+	});
+
+	it("cancels a PTY command on Ctrl+] only, and brackets a paste only for a program that asked", async () => {
+		const { ctx, executeBash, runs, run } = createCwdContext("/tmp");
+		let interceptors: ((event: InputEvent) => boolean)[] = [];
+		const press = (event: InputEvent): boolean => interceptors.some(handler => handler(event));
+		const field = {};
+		const abortBash = vi.fn();
+		Object.assign(ctx.session, { abortBash });
+		Object.assign(ctx, {
+			composer: { field, setKeyPassthrough: () => {} },
+			shell: { size: () => ({ columns: 80, rows: 24 }), focused: () => field },
+			interceptInput: (handler: (event: InputEvent) => boolean) => {
+				interceptors = [handler, ...interceptors];
+				return () => {
+					interceptors = interceptors.filter(entry => entry !== handler);
+				};
+			},
+		});
+		const written: string[] = [];
+		executeBash.mockImplementationOnce(async (_command, _onChunk, options) => {
+			const shown = runs[0]!.run;
+			const rows = () => Bun.stripANSI(printRows(() => ExecRunBlock({ run: shown }), 80).join("\n"));
+			expect(rows()).not.toContain("keys go to the command");
+			options?.pty?.onStdin?.(data => written.push(data));
+			// Forwarding is otherwise invisible, and Ctrl+] is the only way out: the block says so.
+			expect(rows()).toContain("keys go to the command");
+			// A `sudo` password prompt never asked for bracketed pastes: the text arrives bare.
+			press({ type: "paste", paste: { text: "pa$$word" } });
+			await shown.appendPtyChunk("\x1b[?2004h");
+			press({ type: "paste", paste: { text: "abc" } });
+			press({ type: "key", key: key("escape", "\x1b") });
+			expect(press({ type: "key", key: { ...key("ctrl+]", "\x1b[93;5:3u"), kind: "release" } })).toBe(true);
+			expect(abortBash).not.toHaveBeenCalled();
+			expect(press({ type: "key", key: key("ctrl+]", "\x1d") })).toBe(true);
+			return bashResult(undefined, { exitCode: undefined, cancelled: true });
+		});
+
+		await run("sudo -v");
+		expect(written).toEqual(["pa$$word", "\x1b[200~abc\x1b[201~", "\x1b"]);
+		expect(abortBash).toHaveBeenCalledTimes(1);
 		expect(interceptors).toHaveLength(0);
 	});
 

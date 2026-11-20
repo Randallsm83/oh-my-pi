@@ -64,4 +64,10 @@ describe("rewriteGitWorktreeAdd", () => {
 	])("leaves unsupported or unsafe %s unchanged", command => {
 		expect(rewriteGitWorktreeAdd(command, OMP)).toBe(command);
 	});
+
+	it("emits a Windows omp path with forward slashes so zsh can exec it", () => {
+		expect(rewriteGitWorktreeAdd("git worktree add ../wt", ["C:\\Users\\me\\.local\\bin\\omp.exe"])).toBe(
+			"C:/Users/me/.local/bin/omp.exe worktree add -- ../wt",
+		);
+	});
 });

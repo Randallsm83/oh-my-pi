@@ -20,6 +20,7 @@
 - Interactive PTY commands now identify themselves to agent-aware shell startup configuration.
 - User `!` commands accept keyboard input, repaint promptly, and remain open without the model tool deadline while interactive input is available.
 - Preserved SIXEL images in tool-result fallback output.
+- `git worktree add` in bash no longer fails with `command not found` for the omp executable when the shell is zsh on Windows.
 
 ## [19.5.1] - 2026-12-11
 

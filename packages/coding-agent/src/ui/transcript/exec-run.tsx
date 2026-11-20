@@ -72,6 +72,8 @@ export type ExecRunTerm = {
 	readonly lang?: string;
 	/** The output rows arrive styled (a PTY replay): no muted wash. */
 	readonly styled: boolean;
+	/** The run took the keyboard: Esc goes to the program and Ctrl+] cancels. */
+	readonly interactive?: boolean;
 	/** Output rows, one per line. */
 	readonly lines: readonly string[];
 	/** Placeholders of images the terminal cannot show. */
@@ -125,6 +127,7 @@ export class ExecRun {
 	readonly #completion = signal<ExecCompletion | undefined>(undefined);
 	readonly #expanded = signal(false);
 	readonly #pty = signal(false);
+	readonly #interactive = signal(false);
 	readonly #ptyViewport: { readonly cols: number; readonly rows: number };
 	#replay: PtyReplay | undefined;
 
@@ -163,6 +166,15 @@ export class ExecRun {
 		return this.#pty;
 	}
 
+	/** Whether the user's keys go to the run's PTY (a `!` command that took the keyboard). */
+	get interactive(): Accessor<boolean> {
+		return this.#interactive;
+	}
+
+	setInteractive(interactive: boolean): void {
+		this.#interactive.set(interactive);
+	}
+
 	/** Ms run so far, or in total once settled (read untracked: the terminal counts on). */
 	elapsedMs(): number {
 		return Math.max(0, Math.round((this.#endedAt() ?? untrack(() => this.#now())) - this.#startedAt));
@@ -191,6 +203,11 @@ export class ExecRun {
 	/** The bytes `key` sends the run's PTY (cursor keys follow the program's application-cursor mode). */
 	ptyInput(key: KeyEvent): string {
 		return ptyKeyBytes(key, this.#replay?.applicationCursorKeys() ?? false);
+	}
+
+	/** The bytes a paste of `text` sends the run's PTY: bracketed only when the program asked for it (`DECSET 2004`). */
+	ptyPaste(text: string): string {
+		return this.#replay?.bracketedPaste() ? `\x1b[200~${text}\x1b[201~` : text;
 	}
 
 	/** The run ended: exit code (none when cancelled), final output and notes. */
@@ -273,6 +290,7 @@ export function ExecRunBlock(props: { readonly run: ExecRun }): JSXNode {
 		color,
 		...(shell ? {} : { lang }),
 		styled: run.pty(),
+		...(run.interactive() ? { interactive: true } : {}),
 		lines: lines(),
 		images: images().list.map(image => imagePlaceholder(image)),
 		imageBlobs: images().list.map(image => imageBlob(image)),

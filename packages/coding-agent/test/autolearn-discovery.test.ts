@@ -3,10 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AGENT_PLUGIN_MANIFEST_SCHEMA } from "@oh-my-pi/pi-coding-agent/discovery/agent-plugin-format";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { cfgSkills } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
+import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { YAML } from "bun";
 
 type Location = "managed" | "native" | "agents" | "custom" | "claudeProject" | "claudeHome";
 
@@ -49,6 +53,86 @@ describe("managed-skills discovery", () => {
 			customDirectories: options.custom ? [dirs.custom] : undefined,
 			enableClaudeProject: options.enableClaudeProject,
 		});
+
+	it("removes authored, custom, managed and plugin app skills after F-to-C reload and restores them on F", async () => {
+		const pluginDir = home.join("plugin");
+		await Bun.write(
+			path.join(pluginDir, "plugin.json"),
+			JSON.stringify({ $schema: AGENT_PLUGIN_MANIFEST_SCHEMA, name: "scoped-plugin" }),
+		);
+		for (const [dir, source] of [
+			[dirs.native, "authored"],
+			[dirs.custom, "custom"],
+			[dirs.managed, "managed"],
+			[path.join(pluginDir, "skills"), "plugin"],
+		] as const) {
+			for (const kind of ["comfy", "general"]) {
+				const name = `${kind}-${source}`;
+				await Bun.write(
+					path.join(dir, name, "SKILL.md"),
+					`---\nname: ${name}\ndescription: ${kind} skill from ${source}.\n---\n\n# ${name}\n`,
+				);
+			}
+		}
+		const overlayPath = home.join("scope.yml");
+		await Bun.write(
+			overlayPath,
+			YAML.stringify({
+				skills: {
+					enableCodexUser: false,
+					enableClaudeUser: false,
+					enableClaudeProject: false,
+					enablePiUser: true,
+					enablePiProject: false,
+					enableAgentsUser: false,
+					enableAgentsProject: false,
+					customDirectories: [dirs.custom],
+					ignoredSkills: [{ excludePathPrefixes: ["F:/"], values: ["comfy-*"] }],
+				},
+			}),
+		);
+		const id = Snowflake.next();
+		const fCwd = path.resolve(`F:/scope-${id}`);
+		const cCwd = path.resolve(`C:/scope-${id}`);
+		const settings = await Settings.loadIsolated({
+			cwd: fCwd,
+			agentDir: getAgentDir(),
+			inMemory: true,
+			configFiles: [overlayPath],
+		});
+		const loadNames = async (scope: Settings) => {
+			const { skills } = await loadSkills({
+				...cfgSkills.get(scope),
+				cwd: scope.getCwd(),
+				extensionRoots: {
+					explicit: [pluginDir],
+					mode: "explicit-only",
+					configured: [],
+					configuredLevel: "user",
+				},
+			});
+			return skills.map(skill => skill.name).sort();
+		};
+		const allSkills = [
+			"comfy-authored",
+			"comfy-custom",
+			"comfy-managed",
+			"comfy-plugin",
+			"general-authored",
+			"general-custom",
+			"general-managed",
+			"general-plugin",
+		];
+		const generalSkills = ["general-authored", "general-custom", "general-managed", "general-plugin"];
+
+		expect(await loadNames(settings)).toEqual(allSkills);
+		expect(await loadNames(await settings.cloneForCwd(cCwd))).toEqual(generalSkills);
+		expect(await loadNames(settings)).toEqual(allSkills);
+		await settings.reloadForCwd(cCwd);
+		expect(await loadNames(settings)).toEqual(generalSkills);
+		await settings.reloadForCwd(fCwd);
+		expect(await loadNames(settings)).toEqual(allSkills);
+	});
 
 	it.each<[string, Location[], { custom?: boolean; enableClaudeProject?: boolean }, string]>([
 		["surfaces a lone managed skill", ["managed"], {}, "omp-managed:user"],

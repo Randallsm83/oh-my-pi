@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { BashPtyOptions, BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { ComposerOwner, InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
@@ -997,5 +999,66 @@ describe("InputController global tool-output expand (ctrl+o)", () => {
 		expect(t.ctx.toolOutputExpanded).toBe(false);
 		expect(t.press("ctrl+x")).toBe("global");
 		expect(t.ctx.toolOutputExpanded).toBe(true);
+	});
+});
+
+describe("InputController while a `!` command owns the keyboard", () => {
+	it("leaves app shortcuts and Esc to the command until the run ends", async () => {
+		const t = wired();
+		const toggleThinking = vi.spyOn(t.controller, "toggleThinkingBlockVisibility").mockImplementation(() => {});
+		Object.assign(t.fn.shell, { size: () => ({ columns: 80, rows: 24 }) });
+		Object.assign(t.fn, { presentExecRun: () => ({ record() {} }), statusLine: { refreshVcs() {} } });
+		const written: string[] = [];
+		const exit = Promise.withResolvers<BashResult>();
+		Object.assign(t.session, {
+			executeBash: (_command: string, _onChunk: unknown, options?: { pty?: BashPtyOptions }) => {
+				options?.pty?.onStdin?.(data => written.push(data));
+				return exit.promise;
+			},
+		});
+		const running = new CommandController(t.ctx).handleBashCommand("fzf");
+
+		// Thinking toggle, history search, external editor, tool activity, display reset, tool expand,
+		// image paste, the focused-agent ←, the /btw letters and the interrupt key: all the program's.
+		for (const id of [
+			"ctrl+t",
+			"ctrl+r",
+			"ctrl+g",
+			"ctrl+shift+o",
+			"alt+l",
+			"ctrl+o",
+			"ctrl+v",
+			"left",
+			"b",
+			"f",
+			"escape",
+		])
+			expect(t.press(id)).toBe("intercepted");
+		expect(written).toEqual(["\x14", "\x12", "\x07", "\x1bl", "\x0f", "\x16", "\x1b[D", "b", "f", "\x1b"]);
+		expect(toggleThinking).not.toHaveBeenCalled();
+		expect(t.ctx.showHistorySearch).not.toHaveBeenCalled();
+		expect(t.ctx.toolOutputExpanded).toBe(false);
+		expect(t.session.abortBash).not.toHaveBeenCalled();
+		// A dialog keeps its keys; the command gets them again once focus is back on the composer.
+		t.setFocused(fakeNode("list", () => true));
+		expect(t.press("x")).toBe("focused");
+		t.setFocused(t.editor.field);
+		expect(t.press("x")).toBe("intercepted");
+		expect(t.press("ctrl+]")).toBe("intercepted");
+		expect(t.session.abortBash).toHaveBeenCalledTimes(1);
+
+		exit.resolve({
+			output: "",
+			exitCode: undefined,
+			cancelled: true,
+			truncated: false,
+			totalLines: 0,
+			totalBytes: 0,
+			outputLines: 0,
+			outputBytes: 0,
+		});
+		await running;
+		expect(t.press("ctrl+t")).toBe("global");
+		expect(toggleThinking).toHaveBeenCalledTimes(1);
 	});
 });

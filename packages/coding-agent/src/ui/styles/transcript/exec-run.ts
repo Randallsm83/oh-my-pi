@@ -85,8 +85,11 @@ function paintExecRun(node: UiNode, cx: PaintContext): Block {
 	if (running) {
 		const frames = theme.symbols.spinnerFrames;
 		const frame = frames[spinnerIndex(cx, frames.length)]!;
-		const interrupt = keyLabel(theme, appInterruptKeys()[0] ?? "escape");
-		label = `${theme.fg(color, frame)} ${theme.fg("muted", `Running… (${interrupt} to cancel)`)}`;
+		// A run that took the keyboard gets Esc itself; only Ctrl+] cancels it.
+		const hint = term.interactive
+			? `keys go to the command · ${keyLabel(theme, "ctrl+]")} to cancel`
+			: `${keyLabel(theme, appInterruptKeys()[0] ?? "escape")} to cancel`;
+		label = `${theme.fg(color, frame)} ${theme.fg("muted", `Running… (${hint})`)}`;
 	} else if (props.status === "cancelled") label = theme.fg("warning", "cancelled");
 	else if (props.status === "error") label = theme.fg("error", `exit ${props.exit}`);
 	rows.push(rule(theme, color, width, label));

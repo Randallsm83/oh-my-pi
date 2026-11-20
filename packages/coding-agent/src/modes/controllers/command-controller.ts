@@ -2063,6 +2063,7 @@ export class CommandController {
 						// the keyboard so Tern delivers those keys to the interceptor.
 						detachInput = this.#forwardKeysToPty(run, write);
 						this.ctx.composer.setKeyPassthrough(true);
+						run.setInteractive(true);
 					},
 				},
 			});
@@ -2105,20 +2106,23 @@ export class CommandController {
 	}
 
 	/**
-	 * Routes composer keystrokes to a running `!` command's PTY so it can answer
-	 * its own prompts (`read`, shell-startup questions), like a foreground job.
-	 * The interrupt key still cancels; focused dialogs and mouse reports keep
-	 * their input. Returns the detach function.
+	 * Gives a running `!` command the keyboard while the composer holds focus: every key
+	 * (Esc and the app's shortcuts included) and paste goes to its PTY, like a foreground
+	 * job. Ctrl+] cancels the run; focused dialogs and mouse reports keep their input.
+	 * Returns the detach function.
 	 */
 	#forwardKeysToPty(run: ExecRun, write: (data: string) => void): () => void {
 		return this.ctx.interceptInput(event => {
 			if (this.ctx.shell.focused() !== this.ctx.composer.field) return false;
 			if (event.type === "paste") {
-				write(`\x1b[200~${event.paste.text}\x1b[201~`);
+				write(run.ptyPaste(event.paste.text));
 				return true;
 			}
 			if (event.type !== "key") return false;
-			if (this.ctx.keybindings.matches(event.key, "app.interrupt")) return false;
+			if (event.key.id === "ctrl+]") {
+				if (event.key.kind !== "release") this.ctx.session.abortBash();
+				return true;
+			}
 			const bytes = run.ptyInput(event.key);
 			if (bytes) write(bytes);
 			return true;

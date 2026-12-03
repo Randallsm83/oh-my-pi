@@ -476,7 +476,10 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 			const executed: unknown[] = [];
 			const tool = new BashTool(
 				bashSession([flagTool("fake", executed)], {
-					settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bash.userShell": true }),
+					settings: Settings.isolated({
+						"bash.userShell": true,
+						"launch.enabled": true,
+					}),
 				}),
 			);
 
@@ -486,9 +489,43 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 			const { text } = await run(tool, "fake --flag v");
 			expect(text).toContain("fake:v");
 			expect(executed).toEqual([{ flag: "v" }]);
+			// `o2ctl` is the embedded shell's own control command, not a mounted tool.
+			expect((await run(tool, "o2ctl --help")).text).toContain("o2ctl services list");
 		} finally {
 			shellConfig.mockRestore();
 		}
+	});
+});
+
+describe("o2ctl never leaves the embedded shell", () => {
+	it("refuses pty and stays off a client terminal", async () => {
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-o2ctl",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output: "from-client-terminal\n", truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+		const createTerminal = spyOn(bridge, "createTerminal");
+		// The client route resolves the configured shell; any existing file stands in for it.
+		const shellPath = path.join(cwd, "bash");
+		await Bun.write(shellPath, "");
+		const tool = new BashTool(
+			bashSession([], {
+				settings: Settings.isolated({ "launch.enabled": true, shellPath }),
+				getClientBridge: () => bridge,
+			}),
+		);
+
+		await expect(tool.execute("o2ctl-pty", { command: "o2ctl --help", pty: true })).rejects.toThrow(ToolError);
+
+		// Control: a plain line does go to the client terminal.
+		expect((await run(tool, "echo plain")).text).toContain("from-client-terminal");
+		expect(createTerminal).toHaveBeenCalledTimes(1);
+
+		expect((await run(tool, "o2ctl --help")).text).toContain("o2ctl services list");
+		expect(createTerminal).toHaveBeenCalledTimes(1);
 	});
 });
 

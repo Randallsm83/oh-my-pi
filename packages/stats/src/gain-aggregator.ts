@@ -125,6 +125,8 @@ interface SnapcompactRecord {
 interface SnapcompactSets {
 	records: SnapcompactRecord[];
 	projects: Set<string>;
+	/** Newest record for the project in the whole journal, not only the range; null when there is none. */
+	lastTs: number | null;
 }
 
 async function readProjectsBySession(sessions: readonly string[]): Promise<Map<string, Set<string>>> {
@@ -166,9 +168,9 @@ async function readSnapcompactRecords(cutoff: number | null, project: string | n
 	try {
 		stat = await fs.stat(filePath);
 	} catch (err) {
-		if (isEnoent(err)) return { records: [], projects: new Set() };
+		if (isEnoent(err)) return { records: [], projects: new Set(), lastTs: null };
 		logger.debug("gain-aggregator: failed to stat snapcompact-savings.jsonl", { err: String(err) });
-		return { records: [], projects: new Set() };
+		return { records: [], projects: new Set(), lastTs: null };
 	}
 
 	const cacheKey = `${filePath}:${stat.mtimeMs}:${stat.size}`;
@@ -180,9 +182,9 @@ async function readSnapcompactRecords(cutoff: number | null, project: string | n
 		try {
 			text = await Bun.file(filePath).text();
 		} catch (readErr) {
-			if (isEnoent(readErr)) return { records: [], projects: new Set() };
+			if (isEnoent(readErr)) return { records: [], projects: new Set(), lastTs: null };
 			logger.debug("gain-aggregator: failed to read snapcompact-savings.jsonl", { err: String(readErr) });
-			return { records: [], projects: new Set() };
+			return { records: [], projects: new Set(), lastTs: null };
 		}
 
 		parsed = parseJsonlLenient<SnapcompactRecord>(text);
@@ -198,7 +200,16 @@ async function readSnapcompactRecords(cutoff: number | null, project: string | n
 		seen.add(key);
 		deduped.push(rec);
 	}
-	const projectsBySession = await readProjectsBySession(deduped.map(rec => rec.session));
+	// A project filter needs every session's folders: its newest record may predate the range.
+	const projectsBySession = await readProjectsBySession((project === null ? deduped : parsed).map(rec => rec.session));
+	const inProject = (session: string) => {
+		if (project === null) return true;
+		const sessionProjects = projectsBySession.get(session);
+		return (
+			sessionProjects !== undefined &&
+			Array.from(sessionProjects).some(sessionProject => matchesProject(sessionProject, project))
+		);
+	};
 	const projects = new Set<string>();
 	const records: SnapcompactRecord[] = [];
 	for (const rec of deduped) {
@@ -206,18 +217,14 @@ async function readSnapcompactRecords(cutoff: number | null, project: string | n
 		if (sessionProjects) {
 			for (const sessionProject of sessionProjects) projects.add(sessionProject);
 		}
-		if (project !== null) {
-			if (
-				!sessionProjects ||
-				!Array.from(sessionProjects).some(sessionProject => matchesProject(sessionProject, project))
-			) {
-				continue;
-			}
-		}
-		records.push(rec);
+		if (inProject(rec.session)) records.push(rec);
+	}
+	let lastTs: number | null = null;
+	for (const rec of parsed) {
+		if ((lastTs === null || rec.ts > lastTs) && inProject(rec.session)) lastTs = rec.ts;
 	}
 
-	return { records, projects };
+	return { records, projects, lastTs };
 }
 
 interface CompactionRow {
@@ -230,7 +237,7 @@ interface CompactionRow {
 async function readSnapcompactCompactions(
 	cutoff: number | null,
 	project: string | null,
-): Promise<{ rows: CompactionRow[]; projects: Set<string> }> {
+): Promise<{ rows: CompactionRow[]; projects: Set<string>; lastTs: number | null }> {
 	const database = await initDb();
 	const rows = database
 		.query<CompactionRow, [number]>(
@@ -238,7 +245,22 @@ async function readSnapcompactCompactions(
 		)
 		.all(cutoff ?? 0);
 	const projects = new Set(rows.map(row => row.folder));
-	return { rows: project === null ? rows : rows.filter(row => matchesProject(row.folder, project)), projects };
+	// Newest of all time, not of the range: a quiet range must not read as "never compacted".
+	const lastByFolder = database
+		.query<Pick<CompactionRow, "folder" | "timestamp">, []>(
+			"SELECT folder, MAX(timestamp) AS timestamp FROM snapcompact_compactions GROUP BY folder",
+		)
+		.all();
+	let lastTs: number | null = null;
+	for (const last of lastByFolder) {
+		if (project !== null && !matchesProject(last.folder, project)) continue;
+		if (lastTs === null || last.timestamp > lastTs) lastTs = last.timestamp;
+	}
+	return {
+		rows: project === null ? rows : rows.filter(row => matchesProject(row.folder, project)),
+		projects,
+		lastTs,
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +350,7 @@ export async function getGainDashboardStats(
 	return {
 		overall,
 		bySource: { snapcompact: toolResults, compaction },
+		lastHit: { snapcompact: toolResultSets.lastTs, compaction: compactionSets.lastTs },
 		timeSeries,
 		project: effectiveProject,
 		projects,

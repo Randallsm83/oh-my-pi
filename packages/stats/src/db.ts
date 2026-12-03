@@ -114,6 +114,11 @@ const FORK_DEDUPE_KEY = "fork_dedupe_v1";
 // classification while re-attributing mounted `xd://` calls. Both upstream and
 // this fork previously used v3 for different repairs, so re-parse both histories.
 const TOOL_CALLS_BACKFILL_KEY = "tool_calls_v4";
+// Tool commands arrived in 19.1.0 (2026-11-21): mounted tools run inside a `bash`
+// line, which earlier ingests counted as `bash` alone. Only a transcript written
+// since then can hold one, so only those are re-parsed.
+const TOOL_COMMAND_CALLS_BACKFILL_KEY = "tool_command_calls_v1";
+const TOOL_COMMANDS_INTRODUCED_MS = Date.UTC(2026, 10, 21);
 // Older ingests dropped `Usage.orchestration` (never a stored column) when
 // pricing, so subscription models billed on orchestration tokens — multi-agent
 // Grok most notably — were priced from conversation buckets alone and could not
@@ -630,6 +635,7 @@ function initializeStatsDatabase(database: Database): void {
 	database.run("CREATE INDEX IF NOT EXISTS idx_user_messages_prose_hash ON user_messages(prose_hash)");
 	backfillUserMessages(database);
 	backfillToolCalls(database);
+	backfillToolCommandCalls(database);
 	backfillReingestCosts(database);
 	backfillUnpricedCosts(database);
 	repairUserMessageLinks(database);
@@ -1655,6 +1661,24 @@ function backfillToolCalls(database: Database): void {
 }
 
 /**
+ * One-shot offset reset for transcripts that can hold tool commands (see
+ * {@link TOOL_COMMANDS_INTRODUCED_MS}), so the next sync re-parses them and
+ * writes one row per mounted tool a `bash` line ran. Older history is left
+ * alone. Same sentinel protocol as {@link backfillToolCalls}.
+ */
+function backfillToolCommandCalls(database: Database): void {
+	const row = database.query("SELECT value FROM meta WHERE key = ?").get(TOOL_COMMAND_CALLS_BACKFILL_KEY) as
+		| { value: string }
+		| undefined;
+	if (!shouldResetBackfill(row?.value)) return;
+
+	database.query("DELETE FROM file_offsets WHERE last_modified >= ?").run(TOOL_COMMANDS_INTRODUCED_MS);
+	database
+		.query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)")
+		.run(TOOL_COMMAND_CALLS_BACKFILL_KEY, BACKFILL_PENDING);
+}
+
+/**
  * One-shot `file_offsets` wipe so the next sync re-parses every session and
  * re-prices `messages` from source. Pre-fix ingests priced subscription rows
  * from the four stored token buckets only, dropping `Usage.orchestration`
@@ -1822,6 +1846,7 @@ export function markSessionBackfillsComplete(): void {
 		for (const key of [
 			USER_MESSAGES_BACKFILL_KEY,
 			TOOL_CALLS_BACKFILL_KEY,
+			TOOL_COMMAND_CALLS_BACKFILL_KEY,
 			PRIORITY_PREMIUM_REQUESTS_BACKFILL_KEY,
 			COST_REINGEST_BACKFILL_KEY,
 			COST_UNPRICED_BACKFILL_KEY,
@@ -2149,12 +2174,30 @@ export function updateToolResults(links: Iterable<ToolResultLink>): number {
 		SET result_chars = ?, is_error = ?
 		WHERE session_file = ? AND tool_call_id = ? AND result_chars IS NULL
 	`);
+	// A tool command's carrier may have been stored by an earlier pass, so its row copies the carrier's
+	// identity here. Rows the same parse already wrote, and carriers another transcript owns, change nothing.
+	const command = db.query(`
+		INSERT OR IGNORE INTO tool_calls (session_file, entry_id, tool_call_id, folder, tool_name, model, provider,
+			timestamp, agent_type, calls_in_turn, args_chars, result_chars, is_error)
+		SELECT session_file, entry_id, ?, folder, ?, model, provider, timestamp, agent_type, 0, ?, 0, ?
+		FROM tool_calls WHERE session_file = ? AND tool_call_id = ?
+	`);
 
 	let updated = 0;
 	atomically(db, () => {
 		for (const link of links) {
 			const result = stmt.run(link.resultChars, link.isError ? 1 : 0, link.sessionFile, link.toolCallId);
 			updated += result.changes;
+			for (const ran of link.toolCommands ?? []) {
+				updated += command.run(
+					ran.toolCallId,
+					ran.toolName,
+					ran.argsChars,
+					ran.isError ? 1 : 0,
+					link.sessionFile,
+					link.toolCallId,
+				).changes;
+			}
 		}
 	});
 	return updated;

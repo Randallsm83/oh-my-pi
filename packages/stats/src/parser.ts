@@ -26,6 +26,7 @@ import type {
 	SnapcompactCompactionStats,
 	ToolApprovalStats,
 	ToolCallStats,
+	ToolCommandCall,
 	ToolResultLink,
 	UserMessageLink,
 	UserMessageStats,
@@ -569,12 +570,40 @@ function extractToolResultLink(sessionFile: string, entry: SessionMessageEntry):
 			}
 		}
 	}
+	const toolCommands = extractToolCommands(msg.toolCallId, msg.details);
 	return {
 		sessionFile,
 		toolCallId: msg.toolCallId,
 		resultChars,
 		isError: isToolExecutionError(msg),
+		...(toolCommands.length > 0 && { toolCommands }),
 	};
+}
+
+/**
+ * Since 19.1.0 a mounted tool (MCP servers, plugin tools, memory) runs as a tool
+ * command inside a `bash` line, so the model's call block names only `bash`.
+ * The result's `details.toolCommands` lists what the line dispatched: each
+ * `execute` dispatch is a call of that tool, while a `help` dispatch only
+ * printed usage. The id carries the dispatch's position in the line, so a
+ * re-parse derives the same one.
+ */
+function extractToolCommands(carrierCallId: string, details: unknown): ToolCommandCall[] {
+	if (!isRecord(details) || !Array.isArray(details.toolCommands)) return [];
+	const commands: ToolCommandCall[] = [];
+	for (const [position, dispatch] of details.toolCommands.entries()) {
+		if (!isRecord(dispatch) || dispatch.mode !== "execute") continue;
+		if (typeof dispatch.tool !== "string" || typeof dispatch.exitCode !== "number") continue;
+		const toolName = sanitizeToolName(dispatch.tool);
+		if (toolName === null) continue;
+		commands.push({
+			toolCallId: `${carrierCallId}#${position}`,
+			toolName,
+			argsChars: JSON.stringify(dispatch.args ?? {}).length,
+			isError: dispatch.exitCode !== 0,
+		});
+	}
+	return commands;
 }
 
 const LF = 0x0a;
@@ -922,6 +951,16 @@ export async function parseSessionFile(
 			if (call && call.resultChars === undefined) {
 				call.resultChars = link.resultChars;
 				call.isError = link.isError;
+			}
+			// A full parse writes the tool commands with their carrier, so replays reconcile them like any call.
+			if (call) {
+				for (const command of link.toolCommands ?? []) {
+					if (callsById.has(command.toolCallId)) continue;
+					// The model emitted the carrier alone: it keeps the turn's usage share and the result size.
+					const ran: ToolCallStats = { ...call, ...command, callsInTurn: 0, resultChars: 0 };
+					toolCalls.push(ran);
+					callsById.set(ran.toolCallId, ran);
+				}
 			}
 			return;
 		}

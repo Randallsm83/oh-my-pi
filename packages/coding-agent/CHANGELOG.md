@@ -26,7 +26,7 @@
 - Pasting into a user `!` command that did not request bracketed paste (such as a `sudo` password prompt) no longer sends stray `ESC[200~` markers.
 - Advisor notes queued during a `pause_turn` continuation now reach the agent in that continuation instead of appearing as a card after the run.
 - `git worktree add` in bash no longer fails with `command not found` for the omp executable when the shell is zsh on Windows.
-- With `bash.userShell` enabled, a bash line that names a session tool command now runs in the embedded shell instead of failing with `command not found` in the user shell.
+- With `bash.userShell` enabled, a bash line that names a session tool command or `o2ctl` now runs in the embedded shell instead of failing with `command not found` in the user shell.
 
 ## [19.5.1] - 2026-12-11
 

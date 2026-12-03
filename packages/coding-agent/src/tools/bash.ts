@@ -1861,10 +1861,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							access,
 						).shellFilesystem(),
 						speech: sessionShellSpeech(this.session),
-						// A line naming a tool command stays on the embedded shell, the only one that has them.
+						// A line naming a tool command or `o2ctl` stays on the embedded shell, the only one that has them.
 						useUserShell:
 							cfgBashUserShell.get(this.session.settings) &&
-							invokedToolCommand(options.command, new Set(options.toolCommands)) === undefined,
+							invokedToolCommand(options.command, new Set([...options.toolCommands, O2CTL_COMMAND])) ===
+								undefined,
 						commands: this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
 							// The job's own signal: the run outlives a call that returned when it was backgrounded.
@@ -2129,11 +2130,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			toolCommands,
 		);
 		if (interception) throw new ToolError(interception);
-		// Tool commands exist only in the embedded shell: a line naming one never leaves it.
-		const invokedCommand = invokedToolCommand(command, toolCommands);
+		// Tool commands and `o2ctl` exist only in the embedded shell: a line naming one never leaves it.
+		const invokedCommand = invokedToolCommand(command, new Set([...toolCommandNameList, O2CTL_COMMAND]));
 		if (invokedCommand !== undefined && pty === true) {
 			throw new ToolError(
-				`\`${invokedCommand}\` is a session tool command and cannot run in a PTY; run it without \`pty\`.`,
+				`\`${invokedCommand}\` runs only in the embedded shell and cannot run in a PTY; run it without \`pty\`.`,
 			);
 		}
 		// Models trained on Codex call the apply_patch tool as a shell command; omp ships no such
@@ -2797,7 +2798,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						access,
 					).shellFilesystem(),
 					speech: sessionShellSpeech(this.session),
-					// A line naming a tool command stays on the embedded shell, the only one that has them.
+					// A line naming a tool command or `o2ctl` stays on the embedded shell, the only one that has them.
 					useUserShell: cfgBashUserShell.get(this.session.settings) && invokedCommand === undefined,
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
 					commands: this.#shellCommands(toolCommandNameList, {

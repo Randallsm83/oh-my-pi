@@ -11,7 +11,7 @@
   - A running user `!` command owns the keyboard: Esc reaches the program, Ctrl+] cancels, pastes are bracketed only on request, and interactive runs have no tool deadline. Code: `src/modes/controllers/command-controller.ts`, `src/ui/transcript/exec-run.tsx`, `src/exec/bash-executor.ts`.
   - `excludePathPrefixes` on path-scoped setting arrays (`skills.ignoredSkills`, `ttsr.disabledRules`).
   - Advisor notes delivered mid-run.
-  - Stats attribution for `xd://` device calls in sessions recorded before upstream 19.1.0 replaced devices with tool commands. Code: `packages/stats/src/parser.ts`.
+  - Stats attribution for mounted tools: `xd://` device calls in sessions recorded before upstream 19.1.0, and tool commands run inside a `bash` line since then (read from the result's `details.toolCommands`). Code: `packages/stats/src/parser.ts`, `packages/stats/src/db.ts`.
 
 ## Architecture & Data Flow
 

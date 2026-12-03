@@ -9,6 +9,7 @@
 ### Fixed
 
 - Fixed tool-usage stats counting calls to mounted `xd://` tools (MCP servers, plugin tools, memory devices) as `write`; existing history is re-attributed on the next sync.
+- Fixed tool-usage stats counting mounted tools run as tool commands (MCP servers, `recall`, `retain` and the like inside a `bash` line) as `bash` only. Each one now also counts as a call of its own tool; sessions since 2026-11-21 are re-attributed on the next sync.
 
 ## [19.5.1] - 2026-12-11
 

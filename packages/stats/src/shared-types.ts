@@ -342,6 +342,8 @@ export interface GainDashboardStats {
 	overall: GainSourceTotals;
 	/** Per-source breakdown. */
 	bySource: Record<GainSource, GainSourceTotals>;
+	/** Epoch ms each source last saved anything for the active project, whatever the range; null when it never has. */
+	lastHit: Record<GainSource, number | null>;
 	/** Daily time series. */
 	timeSeries: GainTimeSeriesPoint[];
 	/** Active project filter (cwd prefix), or null for all projects. */

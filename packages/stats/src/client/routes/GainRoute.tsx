@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { getGainDashboardStats } from "../api";
 import { Chart, type ChartSeries, Legend } from "../charts";
-import { formatBytes, formatCompact, formatInteger, formatPercent } from "../data/formatters";
+import { formatBytes, formatCompact, formatInteger, formatPercent, formatRelativeTime } from "../data/formatters";
 import { useQuery } from "../data/query";
 import { bucketAxis, rangeMeta } from "../data/range";
 import { densify } from "../data/series";
@@ -29,6 +29,11 @@ const DAY_MS = 86_400_000;
 const SOURCE_LABEL: Record<GainSource, string> = {
 	snapcompact: "Snapcompact imaged tool results",
 	compaction: "Snapcompact compaction (context freed)",
+};
+
+const LAST_HIT_LABEL: Record<GainSource, string> = {
+	compaction: "compaction",
+	snapcompact: "imaged tool result",
 };
 
 /** The server buckets gain by local calendar day (`YYYY-MM-DD`). */
@@ -76,6 +81,15 @@ export function GainRoute({ active, range }: GainRouteProps) {
 	// Keep the chosen project selectable even when the current range never saw it.
 	const projectOptions = project !== null && !projects.includes(project) ? [project, ...projects] : projects;
 	const scope = project ? ` for ${project}` : "";
+	// Not bound to the range: a quiet window otherwise reads as a broken feature.
+	const lastHits = data
+		? (Object.keys(LAST_HIT_LABEL) as GainSource[])
+				.map(source => {
+					const at = data.lastHit[source];
+					return `${LAST_HIT_LABEL[source]} ${at === null ? "never" : formatRelativeTime(at)}`;
+				})
+				.join(", ")
+		: null;
 
 	const chartSeries: ChartSeries[] = [
 		{ key: "daily", label: "Saved per day", color: "var(--chart-primary)", values: series.daily },
@@ -93,7 +107,7 @@ export function GainRoute({ active, range }: GainRouteProps) {
 		<div className="page">
 			<PageHeader
 				title="Gain"
-				description={`Context snapcompact freed by compacting, and tokens it saved by imaging tool results${scope}, in ${meta.windowLabel}.`}
+				description={`Context snapcompact freed by compacting, and tokens it saved by imaging tool results${scope}, in ${meta.windowLabel}.${lastHits ? ` Most recent in any range: ${lastHits}.` : ""}`}
 				actions={
 					projectOptions.length > 0 && (
 						<select

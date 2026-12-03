@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The Gain page now shows when snapcompact last compacted and last imaged a tool result, whatever range is selected, so a quiet period no longer looks like a broken chart.
+
 ### Fixed
 
 - Fixed tool-usage stats counting calls to mounted `xd://` tools (MCP servers, plugin tools, memory devices) as `write`; existing history is re-attributed on the next sync.

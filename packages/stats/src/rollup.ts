@@ -138,7 +138,9 @@ const MESSAGE_ROLLUP_COLUMNS = `bucket, ${MESSAGE_DIMENSIONS}, requests, failed,
 /**
  * Additive per-bucket facts over `tool_calls t LEFT JOIN messages m`. Provider
  * usage comes from the invoking assistant turn divided by `calls_in_turn`, so
- * per-tool token/cost shares stay additive across tools.
+ * per-tool token/cost shares stay additive across tools. A tool command's row
+ * has `calls_in_turn` 0: SQLite divides by zero to NULL, which TOTAL skips, so
+ * the usage stays with the `bash` call that carried it.
  */
 function toolFacts(bucketExpr: string): string {
 	return `

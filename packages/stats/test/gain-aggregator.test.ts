@@ -161,4 +161,36 @@ describe("getGainDashboardStats", () => {
 		await syncAllSessions({ workers: 1 });
 		expect((await getGainDashboardStats("all")).bySource.compaction.savedTokens).toBe(600);
 	});
+
+	it("reports when each source last saved anything, even when the range holds none of it", async () => {
+		await initDb();
+		const old = Date.now() - 48 * 60 * 60 * 1000;
+		const older = old - 60_000;
+		insertMessageStats([
+			makeMessage("/tmp/foo.jsonl", "/Users/me/Code/foo", "foo", old),
+			makeMessage("/tmp/bar.jsonl", "/Users/me/Code/bar", "bar", older),
+		]);
+		const saved = (ts: number, id: string) => ({
+			ts,
+			session: `/tmp/${id}.jsonl`,
+			provider: "openai",
+			model: "gpt",
+			toolCallId: id,
+			savedTokens: 100,
+		});
+		await writeSnapcompactJournal([saved(older, "bar"), saved(old, "foo")]);
+		await writeSession("01_parent.jsonl", [compactionEntry("c1", "snapcompact", 1000, 400)]);
+		await syncAllSessions({ workers: 1 });
+		const compactedAt = Date.parse("2026-11-01T12:00:00.000Z");
+
+		const quiet = await getGainDashboardStats("24h");
+		expect(quiet.bySource.snapcompact.hits).toBe(0);
+		expect(quiet.lastHit).toEqual({ snapcompact: old, compaction: compactedAt });
+
+		// A project filter narrows both: bar imaged earlier and never compacted.
+		expect((await getGainDashboardStats("24h", "/Users/me/Code/bar")).lastHit).toEqual({
+			snapcompact: older,
+			compaction: null,
+		});
+	});
 });

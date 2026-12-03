@@ -253,7 +253,7 @@ export interface ToolCallStats {
 	timestamp: number;
 	/** Which agent produced the call */
 	agentType: AgentType;
-	/** Total tool calls in the same assistant turn (>= 1) */
+	/** Total tool calls in the same assistant turn; 0 for a tool command, which bills to its carrier call */
 	callsInTurn: number;
 	/** Serialized argument characters */
 	argsChars: number;
@@ -274,6 +274,18 @@ export interface ToolResultLink {
 	toolCallId: string;
 	/** Text characters fed back into context */
 	resultChars: number;
+	isError: boolean;
+	/** Mounted tools the call ran as tool commands, each counted as a call of its own */
+	toolCommands?: ToolCommandCall[];
+}
+
+/** One mounted tool run as a tool command inside a carrier call (a `bash` line). */
+export interface ToolCommandCall {
+	/** Carrier call ID plus the command's position in the line */
+	toolCallId: string;
+	toolName: string;
+	/** Serialized argument characters */
+	argsChars: number;
 	isError: boolean;
 }
 

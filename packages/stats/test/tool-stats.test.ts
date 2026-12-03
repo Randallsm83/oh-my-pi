@@ -256,6 +256,82 @@ describe("tool usage stats pipeline", () => {
 		expect(getToolStats()).toMatchObject([{ tool: "grep", calls: 1, resultChars: lateResultText.length, errors: 1 }]);
 	});
 
+	it("counts the mounted tools a bash line ran as tool commands, without billing the turn twice", async () => {
+		const ran = {
+			toolCommands: [
+				{ tool: "recall", mode: "execute", exitCode: 0, args: { query: "a" } },
+				{ tool: "recall", mode: "help", exitCode: 0 },
+				{ tool: "recall", mode: "execute", exitCode: 0, args: { query: "b" } },
+				{ tool: "mcp__qdrant_find", mode: "execute", exitCode: 1, args: { query: "c" } },
+			],
+		};
+		const sessionFile = await writeSessionFile("session.jsonl", "toolcmd1", [
+			turn(
+				"asst-1",
+				TS1,
+				[
+					["call-1", "bash", { command: "recall a; recall --help; recall b; mcp__qdrant_find c" }],
+					["call-2", "grep", GREP_ARGS_1],
+				],
+				[100, 20, 0.01],
+			),
+			result("tr-1", "asst-1", TS1, "call-1", "bash", GREP_RESULT_2, false, ran),
+			result("tr-2", "asst-1", TS1, "call-2", "grep", GREP_RESULT_1),
+		]);
+		const expectAttributed = () => {
+			const stats = getToolStats();
+			expect(stats.map(row => [row.tool, row.calls, row.errors, row.resultChars])).toEqual([
+				["recall", 2, 0, 0],
+				["bash", 1, 0, GREP_RESULT_2.length],
+				["grep", 1, 0, GREP_RESULT_1.length],
+				["mcp__qdrant_find", 1, 1, 0],
+			]);
+			// The model emitted two calls, so the turn's usage still splits across those two alone.
+			expect(stats.reduce((sum, row) => sum + row.totalTokensShare, 0)).toBeCloseTo(100, 6);
+			expect(stats.reduce((sum, row) => sum + row.costShare, 0)).toBeCloseTo(0.01, 8);
+		};
+		await syncAllSessions({ workers: 1 });
+		expectAttributed();
+		await bumpMtime(sessionFile);
+		await syncAllSessions({ workers: 1 });
+		expectAttributed();
+
+		// Model a database last synced before tool commands were attributed.
+		const database = await initDb();
+		database.run("DELETE FROM tool_calls WHERE tool_call_id LIKE 'call-1#%'");
+		database.run("DELETE FROM meta WHERE key = 'tool_command_calls_v1'");
+		closeDb();
+		await syncAllSessions({ workers: 1 });
+		expectAttributed();
+	});
+
+	it("counts a tool command whose result lands in a later sync pass than its bash call", async () => {
+		const sessionFile = await writeSessionFile("session.jsonl", "toolcmd2", [
+			turn("asst-1", TS1, [["call-1", "bash", { command: "recall a" }]]),
+		]);
+		await syncAllSessions({ workers: 1 });
+		expect(getToolStats()).toMatchObject([{ tool: "bash", calls: 1 }]);
+
+		const late = result("tr-1", "asst-1", TS2, "call-1", "bash", GREP_RESULT_2, false, {
+			toolCommands: [{ tool: "recall", mode: "execute", exitCode: 0, args: { query: "a" } }],
+		});
+		await fs.appendFile(sessionFile, `${JSON.stringify(late)}\n`);
+		await bumpMtime(sessionFile);
+		await syncAllSessions({ workers: 1 });
+		expect(getToolStats()).toMatchObject([
+			{ tool: "bash", calls: 1, resultChars: GREP_RESULT_2.length },
+			{ tool: "recall", calls: 1, resultChars: 0 },
+		]);
+
+		// A later full re-parse derives the same row instead of adding or dropping one.
+		setFileOffset(sessionFile, 0, 0);
+		await syncAllSessions({ workers: 1 });
+		expect(getToolStats()).toMatchObject([
+			{ tool: "bash", calls: 1 },
+			{ tool: "recall", calls: 1 },
+		]);
+	});
+
 	it("does not double-count tool calls copied into a forked session file", async () => {
 		const parentFile = await writeSessionFile("01_parent.jsonl", "parent00", STANDARD);
 		// `createBranchedSession` deep-copies the parent's entries (same entry ids, timestamps, and tool call ids).

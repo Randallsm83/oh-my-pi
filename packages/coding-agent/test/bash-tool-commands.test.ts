@@ -4,7 +4,7 @@
  * records, images, precedence over the session's functions and aliases, and the
  * runners that never see tool commands (pty).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -582,7 +582,10 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 			const executed: unknown[] = [];
 			const tool = new BashTool(
 				bashSession([flagTool("fake", executed)], {
-					settings: Settings.isolated({ "bash.autoBackground.enabled": false, "bash.userShell": true }),
+					settings: Settings.isolated({
+						"bash.userShell": true,
+						"launch.enabled": true,
+					}),
 				}),
 			);
 
@@ -592,9 +595,18 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 			const { text } = await run(tool, "fake --flag v");
 			expect(text).toContain("fake:v");
 			expect(executed).toEqual([{ flag: "v" }]);
+			// `o2ctl` is the embedded shell's own control command, not a mounted tool.
+			expect((await run(tool, "o2ctl --help")).text).toContain("o2ctl services list");
 		} finally {
 			shellConfig.mockRestore();
 		}
+	});
+});
+
+describe("o2ctl never leaves the embedded shell", () => {
+	it("refuses pty", async () => {
+		const tool = new BashTool(bashSession([], { settings: Settings.isolated({ "launch.enabled": true }) }));
+		await expect(tool.execute("o2ctl-pty", { command: "o2ctl --help", pty: true })).rejects.toThrow(ToolError);
 	});
 });
 

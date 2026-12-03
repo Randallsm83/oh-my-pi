@@ -21,11 +21,12 @@
 - Published pane-local agent status to WezTerm, with static working indicators on Windows, and cleared it when OMP exits.
 - Preserved split escape sequences and visible-text limits in colored shell output.
 - Interactive PTY commands now identify themselves to agent-aware shell startup configuration.
-- User `!` commands accept keyboard input, repaint promptly, and remain open without the model tool deadline while interactive input is available.
-- A running user `!` command now owns the keyboard: Esc, pastes, and shortcuts such as Ctrl+T/Ctrl+R/Ctrl+O reach the program instead of omp, Ctrl+] cancels the run, and the keyboard returns to the command after a dialog closes.
+- Interactive user `!` commands no longer inherit the bash tool's 300-second deadline.
+- A running user `!` command now owns the keyboard: Esc reaches the program instead of cancelling it, and Ctrl+] cancels the run.
 - Pasting into a user `!` command that did not request bracketed paste (such as a `sudo` password prompt) no longer sends stray `ESC[200~` markers.
 - Advisor notes queued during a `pause_turn` continuation now reach the agent in that continuation instead of appearing as a card after the run.
 - `git worktree add` in bash no longer fails with `command not found` for the omp executable when the shell is zsh on Windows.
+- With `bash.userShell` enabled, a bash line that names a session tool command now runs in the embedded shell instead of failing with `command not found` in the user shell.
 
 ## [19.5.1] - 2026-12-11
 

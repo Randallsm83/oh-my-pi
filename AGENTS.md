@@ -5,10 +5,11 @@
 - **omp** is a terminal coding agent: a CLI/TUI that drives LLMs through tool calls, plus an SDK, RPC/ACP servers, and a local stats dashboard. It is a Bun + TypeScript monorepo backed by a Rust N-API addon.
 - **Primary focus: `packages/coding-agent/`.** Assume work targets it unless told otherwise. When the user says "the agent" or asks "why is agent doing X", they mean this package's code, not you.
 - **This checkout is a personal fork.** `origin` = `Randallsm83/oh-my-pi`, `upstream` = `can1357/oh-my-pi`. The fork's commits sit rebased on an upstream release tag. Pre-rebase states are kept in `backup/pre-rebase-*` branches. Fork additions:
-  - `bash.userShell` runs tool commands in the user's login shell. Code: `src/exec/settings.ts`, `src/tools/bash.ts`.
+  - `bash.userShell` runs tool commands in the user's login shell. A line that names a session tool command stays on the embedded shell, the only one that has them. Code: `src/exec/settings.ts`, `src/tools/bash.ts`.
   - `bash.color` keeps command colors. Code: `src/exec/non-interactive-env.ts`, `src/exec/bash-executor.ts`, `src/tools/streaming-output.ts`, `src/ui/transcript/exec-run.tsx`.
   - The WezTerm `OMP_TITLE` user var, and `OMP_AGENT_SHELL=1` exported in PTY shells.
-  - Keyboard input for user `!` commands.
+  - A running user `!` command owns the keyboard: Esc reaches the program, Ctrl+] cancels, pastes are bracketed only on request, and interactive runs have no tool deadline. Code: `src/modes/controllers/command-controller.ts`, `src/ui/transcript/exec-run.tsx`, `src/exec/bash-executor.ts`.
+  - `excludePathPrefixes` on path-scoped setting arrays (`skills.ignoredSkills`, `ttsr.disabledRules`).
   - Advisor notes delivered mid-run.
   - Stats attribution for `xd://` device calls in sessions recorded before upstream 19.1.0 replaced devices with tool commands. Code: `packages/stats/src/parser.ts`.
 

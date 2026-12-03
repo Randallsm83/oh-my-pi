@@ -239,7 +239,9 @@ If the selected shell includes `bash`, it attempts `getOrCreateSnapshot()`:
 - snapshot creation is best-effort,
 - failure falls back to no snapshot; a failed snapshot is retried after 60 s, or sooner when the rc file's mtime or size or the shell environment changes.
 
-By default the tool path does not wrap commands in the user shell. Set `bash.userShell: true` to route model-facing bash tool commands through the configured user shell — the same `useUserShell` wrap that user `!` bang commands use. When the resolved shell (from `settings.getShellConfig()`, honoring `shellPath`) is zsh or fish, the command is wrapped as `'<shell>' '-l' '-i' '-c' '<command>'` and executed inside the embedded brush shell, so rc files, aliases, and functions apply. Bash shells keep the snapshot mechanism above, and cmd.exe is never wrapped.
+By default the tool path does not wrap commands in the user shell. Set `bash.userShell: true` to route model-facing bash tool commands through the configured user shell — the same `useUserShell` wrap that user `!` bang commands use. When the resolved shell (from `settings.getShellConfig()`, honoring `shellPath`) is zsh or fish, the command is wrapped and executed inside the embedded brush shell, so rc files, aliases, and functions apply: zsh as `'<shell>' '-l' '-i' '-c' '<command>'`, fish as `'<shell>' '-i' '-c' '<command>'` (the login flag is dropped so `status is-login` blocks do not fire on every command). Bash shells keep the snapshot mechanism above, and cmd.exe is never wrapped.
+
+A line that names a session tool command is never wrapped: tool commands exist only in the embedded shell, so `BashTool` passes `useUserShell: false` for it (the same name check that keeps such lines off PTYs and client terminals). The check reads the command text, so a tool name reached through a variable is not seen.
 
 If `prefix` is configured, it wraps the command after any direnv unset prefix.
 

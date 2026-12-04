@@ -23,6 +23,8 @@ export const DAEMON_TCP_ENV = "OMP_DAEMON_TCP";
 export const DAEMON_DIR_ENV = "OMP_DAEMON_DIR";
 /** Set by a re-exec'ing daemon for its successor: path of nothing, presence means "restore from the store". */
 export const DAEMON_RESUME_ENV = "OMP_DAEMON_RESUME";
+/** Set by a re-exec'ing daemon for its successor: the key its store's sealed columns open with. */
+export const DAEMON_SEAL_KEY_ENV = "OMP_DAEMON_SEAL_KEY";
 /** Fixed dimensions negotiated with every supervised PTY. */
 export const DAEMON_PTY_COLUMNS = 120;
 export const DAEMON_PTY_ROWS = 40;

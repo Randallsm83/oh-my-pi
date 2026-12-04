@@ -20,7 +20,7 @@ import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { filesHolding, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 import { type LegacyServerState, STATE_TOOL } from "./reexec-legacy-server";
 import { forceDaemonReexec } from "./reexec-support";
 
@@ -41,8 +41,11 @@ const SHORT_RESUME_GRACE_MS = 1_000;
 const noop = () => {};
 const noCtx = {} as Parameters<MCPTool["execute"]>[3];
 
+/** A credential in a server's configuration: the daemon keeps it to start the server again, never in a file. */
+const SERVER_SECRET = `seal-${crypto.randomUUID()}`;
+
 const CONFIGS: Record<string, MCPStdioServerConfig> = {
-	[MODERN]: { type: "stdio", command: process.execPath, args: [MODERN_FIXTURE] },
+	[MODERN]: { type: "stdio", command: process.execPath, args: [MODERN_FIXTURE], env: { SEAL_PROBE: SERVER_SECRET } },
 	[LEGACY]: { type: "stdio", command: process.execPath, args: [LEGACY_FIXTURE] },
 };
 
@@ -102,7 +105,7 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 	}
 
 	it(
-		"keeps both server processes and their sessions, and the manager's links re-attach by themselves",
+		"keeps both server processes and their sessions, and the manager's links re-attach by themselves; a server's configured env is in no file of the daemon before or after",
 		async () => {
 			// The default grace and idle window: nothing here waits them out (teardown stops the daemon), and
 			// the links must re-attach inside both to find the same processes.
@@ -123,6 +126,7 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 			expect(manager.getServerRuntime(MODERN)).toMatchObject({ state: "running", pid: modernBefore.pid });
 			const unitsBefore = await mcpUnits(daemon);
 			expect(unitsBefore.map(unit => unit.pids).sort()).toEqual([[modernBefore.pid], [legacyBefore.pid]].sort());
+			expect(filesHolding(harness.dir, SERVER_SECRET)).toEqual([]);
 
 			expect(await forceDaemonReexec()).toBe(true);
 
@@ -133,6 +137,7 @@ describe.skipIf(process.platform === "win32")("MCP across a daemon re-exec", () 
 				expect(after.welcome.daemon.startedAt).not.toBe(firstStartedAt);
 				expect(isAlive(modernBefore.pid)).toBe(true);
 				expect(isAlive(legacyBefore.pid)).toBe(true);
+				expect(filesHolding(harness.dir, SERVER_SECRET)).toEqual([]);
 
 				// Nothing reconnects the manager: its links take their leases back on their own,
 				// on the very units (and processes) they held before the exec.

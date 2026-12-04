@@ -344,7 +344,7 @@ export class DaemonStore {
 			moduleState !== null && unit.policy.survive !== "detached" ? seal(moduleState, this.#key) : moduleState;
 		this.#db.transaction(() => {
 			if (hash !== null && envText !== undefined) {
-				this.#db.query("INSERT OR IGNORE INTO envs (hash, env) VALUES (?, ?)").run(hash, envText);
+				this.#db.query("INSERT OR IGNORE INTO envs (hash, env) VALUES (?, ?)").run(hash, seal(envText, this.#key));
 			}
 			this.#db
 				.query(

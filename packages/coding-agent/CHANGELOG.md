@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- Stopped the background daemon writing session environments and MCP server credentials to `daemon.db` in plaintext: they are now sealed with a key that exists only in the daemon's memory, and an existing store is sealed and compacted the first time the new daemon opens it. A detached service that outlives the daemon keeps running but must be started again rather than restarted, since its environment is no longer readable.
 - Applied advisor continuation severity and cooldown rules to notes queued at a completed-answer boundary.
 - Refused `bash.gitGuard` with external `bash.userShell` execution instead of silently bypassing protection; use the embedded shell or a Bash snapshot when the guard is enabled.
 - Published pane-local agent status to WezTerm, with static working indicators on Windows, and cleared it when OMP exits.

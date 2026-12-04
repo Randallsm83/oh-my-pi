@@ -7,6 +7,7 @@
 import * as fs from "node:fs/promises";
 import { execReplace, FileLock, type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
+import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
 import { daemonBuildId } from "./build";
 import { isSameProcess, processStartTime } from "./children";
 import type { ModuleClient, ModuleTunnel } from "./module";
@@ -28,6 +29,7 @@ import {
 	DAEMON_RESUME_ENV,
 	DAEMON_RESUME_LEASE_GRACE_ENV,
 	DAEMON_RESUME_LEASE_GRACE_MS,
+	DAEMON_SEAL_KEY_ENV,
 	DAEMON_WORKER_ARG,
 	type DaemonEvent,
 	type DaemonHello,
@@ -431,6 +433,7 @@ class Daemon {
 			if (value !== undefined) env[name] = value;
 		}
 		env[DAEMON_RESUME_ENV] = "1";
+		env[DAEMON_SEAL_KEY_ENV] = this.#store.sealKey;
 		// The lock cannot cross the exec; a daemon that wins it in the gap sees this record and steps aside.
 		await Bun.write(
 			daemonHandoverPath(),
@@ -544,6 +547,9 @@ function graceMsFromEnv(name: string, fallback: number): number {
 export async function startDaemonFromEnvironment(): Promise<void> {
 	const resumed = process.env[DAEMON_RESUME_ENV] !== undefined;
 	delete process.env[DAEMON_RESUME_ENV];
+	// Out of the OS environment too, before anything is spawned: a terminal inherits that one.
+	const sealKey = process.env[DAEMON_SEAL_KEY_ENV];
+	unsetEnv([DAEMON_SEAL_KEY_ENV]);
 	await fs.mkdir(daemonDir(), { recursive: true, mode: 0o700 });
 	// Native lock: the OS releases it however this process ends. A re-exec'd image waits out a daemon stepping aside.
 	const lock = await acquireDaemonLock(resumed ? LOCK_HANDOVER_TIMEOUT_MS : 0);
@@ -556,7 +562,7 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 	let daemon: Daemon | undefined;
 	try {
 		const token = await readOrCreateToken();
-		store = DaemonStore.open(daemonDbPath());
+		store = DaemonStore.open(daemonDbPath(), sealKey);
 		daemon = new Daemon(
 			token,
 			lock,

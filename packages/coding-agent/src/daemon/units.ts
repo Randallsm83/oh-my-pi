@@ -2528,7 +2528,7 @@ export class UnitTable {
 		if (alive && survive === "exec" && this.#resumed && stored.childFds) {
 			if (await this.#adoptExec(entry, stored.childFds, pid)) return;
 		}
-		if (survive === "exec" && this.#resumed && stored.snapshot.state === "restarting") {
+		if (survive === "exec" && this.#resumed && stored.snapshot.state === "restarting" && !stored.envUnavailable) {
 			// prepareReexec held this pending restart across the exec.
 			this.#persist(entry);
 			void this.#relaunch(entry).catch(error =>

@@ -22,7 +22,7 @@ import {
 import { openDaemonTouch } from "../../src/daemon/touch-client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
-import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { filesHolding, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
 let harness: IsolatedDaemon;
 
@@ -43,12 +43,14 @@ async function openUnit(
 	script: string,
 	pty: boolean,
 	survive: "exec" | "none" = "exec",
+	extraEnv: Record<string, string> = {},
 ): Promise<UnitSnapshot> {
 	const env: Record<string, string> = {};
 	for (const name in process.env) {
 		const value = process.env[name];
 		if (value !== undefined) env[name] = value;
 	}
+	Object.assign(env, extraEnv);
 	const proc = { application: "/bin/sh", args: ["-c", script], env, cwd: harness.dir, pty };
 	const { unit } = await client.open({
 		kind: "proc",
@@ -262,6 +264,33 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 			} finally {
 				still?.close();
 			}
+		} finally {
+			after.close();
+		}
+	}, 90_000);
+
+	it("a service restarted after an upgrade starts with the environment it was opened with, which the daemon's files never held; nothing the resumed daemon starts inherits its key", async () => {
+		const client = await daemonClient();
+		const id = crypto.randomUUID();
+		const secret = `seal-${id}`;
+		// Prints the secret without its prefix, and the pid of the launch that printed it.
+		const script = 'echo "probe:$(printf %s "$PROBE" | cut -c6-):$$"; exec sleep 600';
+		const unit = await openUnit(client, "sealed", script, false, "exec", { PROBE: secret });
+		await waitForLog(client, unit.id, `probe:${id}:${unit.pids[0]}`);
+
+		const after = await upgradeToNewer();
+		try {
+			expect(filesHolding(harness.dir, secret)).toEqual([]);
+			const restarted = (await after.request({ op: "restart", unit: unit.id })).unit;
+			harness.track(...restarted.pids);
+			expect(restarted.pids[0]).not.toBe(unit.pids[0]);
+			await waitForLog(after, unit.id, `probe:${id}:${restarted.pids[0]}`);
+
+			// A terminal takes the daemon's own environment under what the unit declares.
+			const reportKey = 'test -n "$OMP_DAEMON_SEAL_KEY" && echo key:inherited || echo key:absent; exec sleep 600';
+			const terminal = await openUnit(after, "terminal", reportKey, true);
+			await waitForLog(after, terminal.id, "key:");
+			expect(await logText(after, terminal.id)).toContain("key:absent");
 		} finally {
 			after.close();
 		}

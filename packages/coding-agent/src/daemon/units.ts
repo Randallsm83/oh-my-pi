@@ -142,6 +142,8 @@ interface ModuleRuntime {
 interface UnitEntry {
 	snapshot: UnitSnapshot;
 	proc?: ProcSpec;
+	/** Restored without its launch environment (`StoredUnit.envUnavailable`): it runs on, but cannot be launched again. */
+	envUnavailable?: boolean;
 	procRuntime?: ProcRuntime;
 	moduleRuntime?: ModuleRuntime;
 	/** Connection that registered an `external` unit. */
@@ -2240,7 +2242,10 @@ export class UnitTable {
 		entry.idleTimer = undefined;
 		const failed = error !== undefined || (exitCode !== undefined && exitCode !== 0);
 		const restart = snapshot.policy.restart;
-		const shouldRestart = !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
+		const shouldRestart =
+			!runtime.stopRequested &&
+			!entry.envUnavailable &&
+			(restart === "always" || (restart === "on-failure" && failed));
 		if (shouldRestart && !this.#shuttingDown) {
 			const uptime = Date.now() - snapshot.startedAt;
 			runtime.consecutiveFailures = uptime >= RESTART_STABLE_MS ? 0 : runtime.consecutiveFailures + 1;
@@ -2380,6 +2385,11 @@ export class UnitTable {
 		const runtime = entry.procRuntime;
 		if (!runtime) throw new Error(`Unit ${entry.snapshot.key} cannot be restarted`);
 		if (!entry.proc) throw new Error(`Service ${entry.snapshot.key} was adopted and has no command to restart`);
+		if (entry.envUnavailable) {
+			throw new Error(
+				`Service ${entry.snapshot.key} outlived the daemon that started it, and its environment was not kept; start it again`,
+			);
+		}
 		await this.#stopEntry(entry, 2_000, "restarting");
 		await runtime.log?.close();
 		runtime.log =
@@ -2433,6 +2443,7 @@ export class UnitTable {
 		entry.outputOffset = stored.outputOffset;
 		entry.completion = stored.completion;
 		entry.pendingCompletions = stored.pendingCompletions;
+		entry.envUnavailable = stored.envUnavailable;
 		if (stored.owner && stored.completion.capable)
 			this.#subscriptions.set(stored.owner, stored.completion.subscriptionId);
 		const wasLive = !isTerminal(stored.snapshot.state);
@@ -2761,6 +2772,7 @@ export class UnitTable {
 				owner: snapshot.owner,
 				completion: entry.completion,
 				pendingCompletions: entry.pendingCompletions,
+				envUnavailable: entry.envUnavailable,
 			});
 		} catch (error) {
 			logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });

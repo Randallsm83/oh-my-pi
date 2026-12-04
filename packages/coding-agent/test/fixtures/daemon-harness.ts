@@ -6,6 +6,7 @@
  * `dispose()`, which also shuts the daemon down, kills any process the test
  * tracked, and removes the dir.
  */
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -44,6 +45,17 @@ export function isAlive(pid: number): boolean {
 /** Whether a daemon currently holds this runtime dir's single-instance lock. */
 export function daemonLockHeld(): boolean {
 	return FileLock.isHeld(daemonLockPath());
+}
+
+/** Files under `dir` whose bytes hold `needle`: where a value meant to stay in memory reached the disk. */
+export function filesHolding(dir: string, needle: string): string[] {
+	const found: string[] = [];
+	for (const entry of fsSync.readdirSync(dir, { recursive: true, withFileTypes: true })) {
+		if (!entry.isFile()) continue;
+		const file = path.join(entry.parentPath, entry.name);
+		if (fsSync.readFileSync(file).includes(needle)) found.push(path.relative(dir, file));
+	}
+	return found;
 }
 
 export class IsolatedDaemon {

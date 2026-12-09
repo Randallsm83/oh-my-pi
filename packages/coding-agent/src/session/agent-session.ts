@@ -19979,6 +19979,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				target,
 				baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
 				signal,
+				reuseListedOffer: true,
 			});
 		} catch (error) {
 			logResetSpend({ trigger: "manual", target, code: "error", error: String(error) });

@@ -1,7 +1,12 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
 import type { UsageReport } from "../usage";
-import { claudeResetClearedBlockScopes, consumeClaudeResetCredit, listClaudeResetCredits } from "../usage/claude-reset";
+import {
+	type ClaudeResetCreditList,
+	claudeResetClearedBlockScopes,
+	consumeClaudeResetCredit,
+	listClaudeResetCredits,
+} from "../usage/claude-reset";
 import { consumeCodexResetCredit, listCodexResetCredits, pickSoonestExpiringCredit } from "../usage/openai-codex-reset";
 import { consumeStencilResetCredit, listStencilResetCredits } from "../usage/stencil-reset";
 import type { CredentialBlocks } from "./blocks";
@@ -22,6 +27,10 @@ import type {
 } from "./types";
 import type { UsageService } from "./usage";
 import type { SpentReset, UsageCache } from "./usage-cache";
+
+/** How long a listed Claude offer may stand in for the pre-spend read of a manual pick. */
+const LISTED_OFFER_REUSE_MS = 30_000;
+const RATE_LIMITED = "rate limited by the provider, HTTP 429";
 
 /** Dependencies for listing and redeeming stored-account reset credits. */
 export interface ResetCreditsDeps {
@@ -65,6 +74,8 @@ export class ResetCredits implements ResetsApi {
 	 * idempotency key, so the retry of the same credit cannot spend a second one.
 	 */
 	#pendingStencilResets = new Map<string, { creditId: string; requestId: string }>();
+	/** Each account's last listed Claude offer, dropped by the next spend attempt on it. */
+	#listedClaudeOffers = new Map<string, { list: ClaudeResetCreditList; listedAt: number }>();
 
 	constructor(deps: ResetCreditsDeps) {
 		this.#deps = deps;
@@ -122,9 +133,15 @@ export class ResetCredits implements ResetsApi {
 					retryAfterMs = delay ?? 0;
 				},
 			};
+			const claudeList = provider === "anthropic" ? await listClaudeResetCredits(auth) : undefined;
+			if (provider === "anthropic") {
+				const accountKey = JSON.stringify([provider, baseUrl, account.credentialId]);
+				if (claudeList) this.#listedClaudeOffers.set(accountKey, { list: claudeList, listedAt: Date.now() });
+				else this.#listedClaudeOffers.delete(accountKey);
+			}
 			const list =
 				provider === "anthropic"
-					? await listClaudeResetCredits(auth)
+					? claudeList
 					: provider === "stencil"
 						? await listStencilResetCredits(auth)
 						: await listCodexResetCredits(auth);
@@ -133,7 +150,7 @@ export class ResetCredits implements ResetsApi {
 					...base,
 					availableCount: 0,
 					credits: [],
-					error: "Failed to load saved resets",
+					error: retryAfterMs !== undefined ? RATE_LIMITED : "Failed to load saved resets",
 					...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
 				};
 			return { ...base, ...list };
@@ -184,6 +201,7 @@ export class ResetCredits implements ResetsApi {
 			creditId,
 			baseUrl,
 			signal: options.signal,
+			reuseListedOffer: options.reuseListedOffer,
 		}).finally(() => this.#resetInFlight.delete(accountKey));
 		this.#resetInFlight.set(accountKey, { creditId, promise });
 		return promise;
@@ -206,7 +224,7 @@ export class ResetCredits implements ResetsApi {
 		provider: string,
 		access: OAuthAccess,
 		accountKey: string,
-		options: { creditId?: string; baseUrl?: string; signal?: AbortSignal },
+		options: { creditId?: string; baseUrl?: string; signal?: AbortSignal; reuseListedOffer?: boolean },
 	): Promise<ResetCreditRedeemOutcome> {
 		const identity = {
 			provider,
@@ -225,8 +243,34 @@ export class ResetCredits implements ResetsApi {
 		let report: UsageReport | null = null;
 		let spentAt: number | undefined;
 		if (provider === "anthropic") {
-			const list = await listClaudeResetCredits(auth);
-			if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
+			// A manual pick of a grant listed moments ago spends that listing: reading the
+			// same offer twice in a row is what the provider throttles. An unconfirmed
+			// earlier spend still reads live, to reconcile against the balance.
+			const listed = this.#listedClaudeOffers.get(accountKey);
+			this.#listedClaudeOffers.delete(accountKey);
+			let rateLimited = false;
+			const list =
+				options.reuseListedOffer &&
+				listed &&
+				creditId !== undefined &&
+				listed.list.nextCreditId === creditId &&
+				Date.now() - listed.listedAt <= LISTED_OFFER_REUSE_MS &&
+				!this.#pendingClaudeResets.has(accountKey)
+					? listed.list
+					: await listClaudeResetCredits({
+							...auth,
+							onRateLimited: () => {
+								rateLimited = true;
+							},
+						});
+			if (!list) {
+				return {
+					...identity,
+					ok: false,
+					code: "credit_list_failed",
+					...(rateLimited ? { reason: RATE_LIMITED } : {}),
+				};
+			}
 			const selected = list.credits.find(credit => credit.id === list.nextCreditId);
 			if (creditId && creditId !== list.nextCreditId) {
 				return { ...identity, ok: false, code: "offer_changed", creditId };

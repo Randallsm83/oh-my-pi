@@ -1652,6 +1652,7 @@ async function runUsageResetCommand(
 						target,
 						baseUrlResolver,
 						signal: AbortSignal.timeout(15_000),
+						reuseListedOffer: true,
 					});
 				} catch (error) {
 					// A transport failure can land after the provider applied the reset.

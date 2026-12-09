@@ -176,6 +176,9 @@ async function fixture(initial?: Partial<ResetState>) {
 			storage.resets.list({ provider: "anthropic", baseUrlResolver, ...options }),
 		redeem: (overrides?: Partial<ResetCreditTarget>) =>
 			storage.resets.redeem({ target: { ...target, ...overrides }, baseUrlResolver }),
+		/** A manual pick of a listed grant, as `omp usage reset <target>` and the `/usage reset` picker send it. */
+		pick: (overrides?: Partial<ResetCreditTarget>) =>
+			storage.resets.redeem({ target: { ...target, ...overrides }, baseUrlResolver, reuseListedOffer: true }),
 	};
 }
 
@@ -245,6 +248,54 @@ describe("Claude saved reset account safety", () => {
 		expect(statuses.every(status => status.error !== undefined)).toBe(true);
 		expect(f.usageRequests).toEqual([DISCOVERY, DISCOVERY]);
 		expect(f.posts).toEqual([]);
+	});
+
+	it("spends a listed grant on a manual pick while the provider throttles a second read of the offer", async () => {
+		const f = await fixture();
+		await f.list();
+		f.state.discoveryStatus = 429;
+		const outcome = await f.pick();
+		expect(outcome.code).toBe("reset");
+		expect(f.usageRequests).toEqual([DISCOVERY, DISCOVERY]);
+		expect(f.posts.map(post => [post.path, post.body.grant_id])).toEqual([
+			["/api/organizations/org-b/reset_rate_limits", "saved-reset"],
+		]);
+	});
+
+	it("names the provider throttle in the listing and the spend refusal, and nowhere else", async () => {
+		const f = await fixture();
+		f.state.discoveryStatus = 429;
+		const rows = await f.list();
+		expect(rows.map(row => row.error?.includes("429"))).toEqual([true, true]);
+		const throttled = await f.redeem();
+		expect(throttled.code).toBe("credit_list_failed");
+		expect(throttled.reason).toContain("429");
+		f.state.discoveryStatus = 500;
+		expect((await f.list()).map(row => row.error?.includes("429"))).toEqual([false, false]);
+		const failed = await f.redeem();
+		expect([failed.code, failed.reason]).toEqual(["credit_list_failed", undefined]);
+		expect(f.posts).toEqual([]);
+	});
+
+	it("reads the live offer for a manual pick whose pinned grant is not the one listed", async () => {
+		const f = await fixture();
+		await f.list();
+		f.state.nextGrant = "next-grant";
+		const outcome = await f.pick({ creditId: "next-grant" });
+		expect(outcome.code).toBe("reset");
+		expect(f.usageRequests).toEqual([DISCOVERY, DISCOVERY, DISCOVERY]);
+		expect(f.posts.map(post => post.body.grant_id)).toEqual(["next-grant"]);
+	});
+
+	it("reads the live balance for a manual pick while an earlier spend is unconfirmed", async () => {
+		const f = await fixture(LOST_RESPONSE);
+		await f.redeem();
+		await f.list();
+		// The lost spend landed after the listing: only a live read shows the lower balance.
+		f.state.remaining = 1;
+		const retry = await f.pick();
+		expect(retry.code).toBe("already_redeemed");
+		expect(f.posts).toHaveLength(1);
 	});
 
 	it("allows fresh usage after a confirmed reset despite an earlier failed usage probe", async () => {

@@ -1638,7 +1638,12 @@ async function runUsageResetCommand(
 			const { outcome } = await markedRedeem(async () => {
 				try {
 					// Bounded like the session executor's redeem: the fence is held until it settles.
-					return await authStorage.resets.redeem({ target, baseUrlResolver, signal: AbortSignal.timeout(15_000) });
+					return await authStorage.resets.redeem({
+						target,
+						baseUrlResolver,
+						signal: AbortSignal.timeout(15_000),
+						reuseListedOffer: true,
+					});
 				} catch (error) {
 					// A transport failure can land after the provider applied the reset.
 					recorded = { code: "error", error: String(error) };

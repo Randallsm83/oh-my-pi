@@ -189,7 +189,7 @@ export function describeRedeemOutcome(outcome: ResetCreditRedeemOutcome, label: 
 		case "no_credit":
 			return `${label}${provider}: no saved resets available to spend${reason}.`;
 		case "credit_list_failed":
-			return `${label}${provider}: couldn't load this account's saved resets (network/auth) — nothing was spent, try again.`;
+			return `${label}${provider}: couldn't load this account's saved resets (${outcome.reason ?? "network/auth"}) — nothing was spent, try again.`;
 		case "nothing_to_reset":
 			return `${label}${provider}: nothing to reset right now — your covered limits aren't constrained, so no credit was spent.`;
 		case "no_account":

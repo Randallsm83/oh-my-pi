@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `reuseListedOffer` to `resets.redeem`: a manual pick of a Claude grant listed within the last 30 seconds spends that listing instead of reading the offer again.
+
+### Fixed
+
+- A saved-reset listing or spend that the provider rate-limits now says so (`rate limited by the provider, HTTP 429`) instead of a generic load failure, and every failed Claude reset discovery is logged with its cause.
+
 ## [19.5.1] - 2026-12-11
 
 ### Changed

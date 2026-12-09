@@ -893,6 +893,13 @@ export type RedeemResetCreditOptions = {
 	target: ResetCreditTarget;
 	baseUrlResolver?: (provider: string) => string | undefined;
 	signal?: AbortSignal;
+	/**
+	 * A manual pick of the grant `list` showed moments ago: spend `target.creditId`
+	 * from that listing instead of reading the Claude offer again. Ignored without a
+	 * pinned `creditId`, for a listing older than 30 seconds, and while an earlier
+	 * spend on the account is unconfirmed.
+	 */
+	reuseListedOffer?: boolean;
 };
 
 /** Controller accepted by {@link OAuthApi.login}; onAuth/onPrompt are required. */

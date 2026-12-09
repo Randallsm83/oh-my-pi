@@ -1627,6 +1627,14 @@ describe("omp usage reset", () => {
 		expect(process.exitCode).toBe(0);
 	});
 
+	it("reads a Claude account's saved resets once before spending the listed grant", async () => {
+		await reset({ target: `claude/${credentialIds().claude}` });
+		expect(
+			requests.filter(request => request.path.endsWith("/api/oauth/usage")).map(request => request.method),
+		).toEqual(["GET"]);
+		expect(consumes()).toHaveLength(1);
+	});
+
 	it.each([
 		["codex/active", "no account is active"],
 		["gemini/1", 'Unknown reset provider "gemini"'],

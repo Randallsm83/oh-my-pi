@@ -2819,9 +2819,15 @@ export class SelectorController {
 			return;
 		}
 		if (!accounts.some(account => account.availableCount > 0)) {
+			const errors = [...new Set(accounts.flatMap(account => (account.error ? [account.error] : [])))];
 			this.ctx.showStatus(
-				accounts.some(account => account.error)
-					? "No saved resets available — some accounts couldn't be reached (try /login)."
+				errors.length > 0
+					? sanitizeText(
+							`No saved resets available — some accounts couldn't be read (${errors.join("; ")}).`.replace(
+								/[\r\n\t]+/g,
+								" ",
+							),
+						)
 					: "No saved rate-limit resets available to spend right now.",
 			);
 			return;

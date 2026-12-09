@@ -29,7 +29,8 @@ import type { SpentReset, UsageCache } from "./usage-cache";
 
 /** How long a listed Claude offer may stand in for the pre-spend read of a manual pick. */
 const LISTED_OFFER_REUSE_MS = 30_000;
-const RATE_LIMITED = "rate limited by the provider, HTTP 429";
+/** The lookup of saved resets was throttled; worded so it cannot be read as a quota block. */
+const RATE_LIMITED = "reset lookup throttled, HTTP 429; not a usage limit";
 
 /** Dependencies for listing and redeeming stored-account reset credits. */
 export interface ResetCreditsDeps {

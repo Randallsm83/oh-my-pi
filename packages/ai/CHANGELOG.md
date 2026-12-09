@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- A saved-reset listing or spend that the provider rate-limits now says so (`rate limited by the provider, HTTP 429`) instead of a generic load failure, and every failed Claude reset discovery is logged with its cause.
+- A saved-reset listing or spend that the provider rate-limits now says so (`reset lookup throttled, HTTP 429; not a usage limit`) instead of a generic load failure, and every failed Claude reset discovery is logged with its cause.
 
 ## [19.5.1] - 2026-12-11
 

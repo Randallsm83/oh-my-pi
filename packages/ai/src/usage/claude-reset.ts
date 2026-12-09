@@ -1,3 +1,4 @@
+import { logger } from "@oh-my-pi/pi-utils";
 import { extractRetryHint } from "@oh-my-pi/pi-utils/fetch-retry";
 import type { UsageReport, UsageResetCredit, UsageResetCredits } from "../usage";
 import { isUsageLimitReached } from "../auth/usage-report";
@@ -294,41 +295,47 @@ async function discoverStatus<T>(
 	parse: (value: unknown) => ParsedStatus<T>,
 ): Promise<Discovery<T>> {
 	const candidates = claudeOAuthBaseUrls(auth.baseUrl);
+	const failed = (reason: string, detail?: string | number): Discovery<T> => {
+		logger.debug("Claude reset discovery failed", { query, reason, ...(detail !== undefined ? { detail } : {}) });
+		return { kind: "failed" };
+	};
 	for (const baseUrl of candidates) {
-		if (auth.signal?.aborted) return { kind: "failed" };
+		if (auth.signal?.aborted) return failed("aborted");
 		let response: Response;
 		try {
 			response = await auth.fetch(`${baseUrl}/usage?${query}`, {
 				headers: buildClaudeOAuthHeaders(auth.accessToken),
 				signal: auth.signal ?? AbortSignal.timeout(5_000),
 			});
-		} catch {
-			return { kind: "failed" };
+		} catch (error) {
+			return failed("request failed", String(error));
 		}
 		if (!response.ok) {
 			if (response.status === 429) auth.onRateLimited?.(extractRetryHint(response));
 			const canFallback =
 				ENDPOINT_ABSENT_STATUSES[response.status] === true && baseUrl !== DEFAULT_CLAUDE_OAUTH_BASE_URL;
 			if (canFallback) continue;
-			return { kind: "failed" };
+			return failed("http status", response.status);
 		}
 		let payload: unknown;
 		try {
 			payload = await response.json();
-		} catch {
-			return { kind: "failed" };
+		} catch (error) {
+			return failed("unreadable body", String(error));
 		}
-		if (!isRecord(payload)) return { kind: "failed" };
+		if (!isRecord(payload)) return failed("unexpected body");
 		const report = parseClaudeUsagePayload(payload, auth, `${baseUrl}/usage?${query}`) ?? undefined;
 		if (field in payload) {
 			const parsed = parse(payload[field]);
-			return parsed.ok ? { kind: "answered", status: parsed.status, baseUrl, report } : { kind: "failed" };
+			return parsed.ok
+				? { kind: "answered", status: parsed.status, baseUrl, report }
+				: failed("unparseable program block", field);
 		}
 		if (isUsageEnvelope(payload)) return { kind: "answered", status: null, baseUrl, report };
 		const canFallback = baseUrl !== DEFAULT_CLAUDE_OAUTH_BASE_URL;
-		if (!canFallback) return { kind: "failed" };
+		if (!canFallback) return failed("program block missing", field);
 	}
-	return { kind: "failed" };
+	return failed("no endpoint answered");
 }
 
 function normalizeCedarList(status: CedarStatus, orgId?: string, baseUrl?: string): ClaudeResetCreditList {

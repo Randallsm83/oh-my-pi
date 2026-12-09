@@ -2823,7 +2823,7 @@ export class SelectorController {
 			this.ctx.showStatus(
 				errors.length > 0
 					? sanitizeText(
-							`No saved resets available — some accounts couldn't be read (${errors.join("; ")}).`.replace(
+							`No saved resets found, and some accounts couldn't be checked (${errors.join("; ")}).`.replace(
 								/[\r\n\t]+/g,
 								" ",
 							),

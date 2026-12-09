@@ -59,7 +59,7 @@ function pickerItem(account: ResetUsageAccount, now: number): TspPickerItem {
 	const reason = account.error ?? (redeemable ? undefined : (account.unavailableReason ?? "no resets usable now"));
 	if (reason) detail.push({ t: ` · ${oneLine(reason)}`, s: account.error ? "error" : "warning" });
 	let resets: TspSpan;
-	if (account.error) resets = { t: "unavailable", s: "error" };
+	if (account.error) resets = { t: "not checked", s: "error" };
 	else if (!redeemable) resets = { t: `${account.availableCount} saved`, s: "dim" };
 	else if (account.redeemableCount === account.availableCount)
 		resets = { t: `${account.redeemableCount} usable`, s: "success" };

@@ -1654,13 +1654,13 @@ describe("omp usage reset", () => {
 			"a failed listing",
 			{ "Bearer codex-spare": "unavailable" },
 			"spare",
-			"spare@example.test [Codex]: saved resets unavailable (Failed to load saved resets)",
+			"spare@example.test [Codex]: saved resets could not be checked (Failed to load saved resets)",
 		],
 		[
 			"a listing that never answers",
 			{ "Bearer codex-team": "stall" },
 			"team",
-			"saved resets unavailable (Failed to load saved resets)",
+			"saved resets could not be checked (Failed to load saved resets)",
 		],
 	])("refuses an account with %s without spending", async (_name, faults, account, message) => {
 		codexListFaults = faults;

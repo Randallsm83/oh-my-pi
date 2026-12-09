@@ -159,7 +159,7 @@ export function resolveResetUsageTarget(
 	const who = `${oneLine(account.label)} [${oneLine(account.providerLabel)}]`;
 	if (account.error) {
 		return {
-			error: `${who}: saved resets unavailable (${oneLine(account.error)}), so nothing was spent.`,
+			error: `${who}: saved resets could not be checked (${oneLine(account.error)}), so nothing was spent.`,
 		};
 	}
 	const credits = account.credits ?? [];
@@ -217,7 +217,7 @@ export function resolveResetUsageTarget(
 export function formatResetUsageAccountLine(account: ResetUsageAccount): string {
 	let detail: string;
 	if (account.error) {
-		detail = `unavailable (${oneLine(account.error)})`;
+		detail = `saved resets not checked (${oneLine(account.error)})`;
 	} else {
 		detail = `${account.availableCount} saved, ${account.redeemableCount} usable now`;
 		if (account.expiresAt) detail += `, expires ${oneLine(account.expiresAt)}`;

@@ -18,6 +18,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal, type ModeTerminalOptions } from "./mode-terminal";
+import { withEnv } from "./Ucodingagen4";
 
 export interface ModeHarnessOptions {
 	/** Default: a file-backed manager rooted in the temp dir. */
@@ -58,7 +59,12 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 	resetSettingsForTest();
 	const tempDir = TempDir.createSync("pi-mode-harness-");
 	const dir = tempDir.path();
-	await Settings.init({ inMemory: true, cwd: dir, overrides: options.settingsOverrides });
+	// Settings read `PI_CONFIG_FILES` when they are built. omp's launcher sets it, so a test run from
+	// an omp session would take that shell's overlay (Vim mode, for one, changes what Escape does).
+	const withoutShellOverlay = { PI_CONFIG_FILES: undefined };
+	await withEnv(withoutShellOverlay, () =>
+		Settings.init({ inMemory: true, cwd: dir, overrides: options.settingsOverrides }),
+	);
 	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 	await options.setup?.({ dir, authStorage });
 	const modelRegistry = new ModelRegistry(authStorage);
@@ -71,7 +77,7 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 		}),
 		sessionManager,
-		settings: Settings.isolated(),
+		settings: await withEnv(withoutShellOverlay, () => Settings.isolated()),
 		modelRegistry,
 		...options.session?.({ dir, modelRegistry, sessionManager }),
 	});

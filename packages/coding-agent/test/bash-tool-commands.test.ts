@@ -24,6 +24,7 @@ import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-a
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -38,7 +39,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
 	releaseShellSessions(cwd);
-	await fs.rm(cwd, { recursive: true, force: true });
+	await removeWithRetries(cwd);
 });
 
 /** Tool printing `<name>:<flag>`, recording every argument object it ran with. */
@@ -533,6 +534,40 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 			// `o2ctl` is the embedded shell's own control command, not a mounted tool.
 			expect((await run(tool, "o2ctl --help")).text).toContain("o2ctl services list");
 		} finally {
+			shellConfig.mockRestore();
+		}
+	});
+
+	it("keeps a line that backgrounds a job on the embedded engine, which reports the job", async () => {
+		const shellConfig = spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: zshPath!,
+			args: ["-c"],
+			env: { PATH: Bun.env.PATH ?? "", HOME: cwd, ZDOTDIR: cwd },
+			prefix: undefined,
+		});
+		const manager = new AsyncJobManager({});
+		try {
+			const tool = new BashTool(
+				bashSession([], { asyncJobManager: manager, settings: Settings.isolated({ "bash.userShell": true }) }),
+			);
+
+			// Controls: these `&` launch nothing, so each line still runs in zsh.
+			expect((await run(tool, 'echo "zsh=$ZSH_VERSION" 2>&1')).text).toMatch(/zsh=\d/);
+			expect((await run(tool, 'echo "zsh=$ZSH_VERSION and=$((3 & 1))"')).text).toMatch(/zsh=\d\S* and=1/);
+			expect((await run(tool, "cat <<EOF\nR & D zsh=$ZSH_VERSION\nEOF")).text).toMatch(/R & D zsh=\d/);
+
+			const { result, text } = await run(tool, "sleep 20 & echo started");
+			const [job] = result.details?.backgroundJobs ?? [];
+			if (!job) throw new Error("expected the backgrounded sleep to be reported as a job");
+			expect(text).toContain(`proc://${job.id}`);
+			expect(manager.getJob(job.id)?.status).toBe("running");
+
+			// A quoted `<<word` opens no heredoc, so the launch after it is still seen.
+			const quoted = await run(tool, "echo '<<true'\nsleep 20 &\ntrue");
+			expect(quoted.result.details?.backgroundJobs).toHaveLength(1);
+		} finally {
+			manager.cancelAll();
+			await manager.dispose();
 			shellConfig.mockRestore();
 		}
 	});

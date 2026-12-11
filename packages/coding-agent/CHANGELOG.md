@@ -28,6 +28,7 @@
 - Advisor notes queued during a `pause_turn` continuation now reach the agent in that continuation instead of appearing as a card after the run.
 - `git worktree add` in bash no longer fails with `command not found` for the omp executable when the shell is zsh on Windows.
 - With `bash.userShell` enabled, a bash line that names a session tool command or `o2ctl` now runs in the embedded shell instead of failing with `command not found` in the user shell.
+- With `bash.userShell` enabled, `cmd &` in a bash line now leaves a tracked `proc://` job again: the line runs in the embedded shell instead of starting the job untracked in the user shell.
 - `omp usage reset <account>` and the `/usage reset` picker no longer read a Claude account's saved resets twice in a row before spending one, which the provider rate-limited so the spend failed with "couldn't load this account's saved resets"; a rate-limited read now names the HTTP 429 instead of "network/auth" or "try /login".
 
 ## [19.5.1] - 2026-12-11

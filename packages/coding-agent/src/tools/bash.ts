@@ -760,6 +760,57 @@ function invokedToolCommand(command: string, names: ReadonlySet<string>): string
 	return undefined;
 }
 
+/** A heredoc from its `<<` (not the here-string `<<<`) through its closing line; group 1 is the opening line. */
+const HEREDOC = /((?<!<)<<-?(?!<)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2[^\n]*\n)[\s\S]*?^[ \t]*\3[ \t]*$/muy;
+const ARITHMETIC_EXPANSION = /\$\(\([^()]*\)\)/uy;
+
+/**
+ * `command` without its heredoc bodies and unquoted `$((…))`, where a `&` is text or an operator.
+ * Both are recognised only outside quotes, so a quoted `<<word` hides nothing that follows it.
+ */
+function withoutNonCommandText(command: string): string {
+	let out = "";
+	let quote: string | undefined;
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		if (ch === "\\" && quote !== "'") {
+			out += command.slice(i, i + 2);
+			i++;
+		} else if (quote !== undefined) {
+			if (ch === quote) quote = undefined;
+			out += ch;
+		} else if (ch === "'" || ch === '"') {
+			quote = ch;
+			out += ch;
+		} else {
+			HEREDOC.lastIndex = ARITHMETIC_EXPANSION.lastIndex = i;
+			const masked = ARITHMETIC_EXPANSION.exec(command) ?? HEREDOC.exec(command);
+			out += masked ? (masked[1] ?? "") : ch;
+			if (masked) i += masked[0].length - 1;
+		}
+	}
+	return out;
+}
+
+/**
+ * Whether `command` leaves a job running with `&`. A user shell would start it where no `proc://`
+ * ID can be given, so such a line stays on the embedded shell. `&&`, `|&` and the `&` of a
+ * redirection (`2>&1`, `&>log`) launch nothing, nor does one in a heredoc body or `$((…))`. The
+ * scan reads the command text: a `&` in a comment counts too, which costs that line the user shell.
+ */
+function launchesBackgroundJob(command: string): boolean {
+	const tokens = lexShellCommand(withoutNonCommandText(command));
+	for (const [i, token] of tokens.entries()) {
+		if (token.kind !== "separator") continue;
+		for (const { index } of token.raw.matchAll(/(?<![&|])&(?!&)/gu)) {
+			const duplicatesFd = index === 0 && /[<>]$/u.test(tokens[i - 1]?.raw ?? "");
+			const redirectsBoth = index === token.raw.length - 1 && tokens[i + 1]?.raw.startsWith(">") === true;
+			if (!duplicatesFd && !redirectsBoth) return true;
+		}
+	}
+	return false;
+}
+
 /** Operators that may join the commands of a line made only of tool commands. */
 const TOOL_COMMAND_LINE_OPERATORS: Record<string, true> = {
 	"": true,
@@ -1861,11 +1912,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							access,
 						).shellFilesystem(),
 						speech: sessionShellSpeech(this.session),
-						// A line naming a tool command or `o2ctl` stays on the embedded shell, the only one that has them.
+						// A line naming a tool command or `o2ctl` stays on the embedded shell, the only one that has
+						// them; so does a line that backgrounds a job, which only that shell tracks.
 						useUserShell:
 							cfgBashUserShell.get(this.session.settings) &&
 							invokedToolCommand(options.command, new Set([...options.toolCommands, O2CTL_COMMAND])) ===
-								undefined,
+								undefined &&
+							!launchesBackgroundJob(options.command),
 						commands: this.#shellCommands(options.toolCommands, {
 							toolCallId: options.toolCallId,
 							// The job's own signal: the run outlives a call that returned when it was backgrounded.
@@ -2798,8 +2851,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						access,
 					).shellFilesystem(),
 					speech: sessionShellSpeech(this.session),
-					// A line naming a tool command or `o2ctl` stays on the embedded shell, the only one that has them.
-					useUserShell: cfgBashUserShell.get(this.session.settings) && invokedCommand === undefined,
+					// A line naming a tool command or `o2ctl` stays on the embedded shell, the only one that has
+					// them; so does a line that backgrounds a job, which only that shell tracks.
+					useUserShell:
+						cfgBashUserShell.get(this.session.settings) &&
+						invokedCommand === undefined &&
+						!launchesBackgroundJob(command),
 					// The call is the run here: a tool command's approval prompt blocks it until answered.
 					commands: this.#shellCommands(toolCommandNameList, {
 						toolCallId,

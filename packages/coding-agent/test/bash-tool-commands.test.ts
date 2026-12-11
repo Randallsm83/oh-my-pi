@@ -495,6 +495,40 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 			shellConfig.mockRestore();
 		}
 	});
+
+	it("keeps a line that backgrounds a job on the embedded engine, which reports the job", async () => {
+		const shellConfig = spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
+			shell: zshPath!,
+			args: ["-c"],
+			env: { PATH: Bun.env.PATH ?? "", HOME: cwd, ZDOTDIR: cwd },
+			prefix: undefined,
+		});
+		const manager = new AsyncJobManager({});
+		try {
+			const tool = new BashTool(
+				bashSession([], { asyncJobManager: manager, settings: Settings.isolated({ "bash.userShell": true }) }),
+			);
+
+			// Controls: these `&` launch nothing, so each line still runs in zsh.
+			expect((await run(tool, 'echo "zsh=$ZSH_VERSION" 2>&1')).text).toMatch(/zsh=\d/);
+			expect((await run(tool, 'echo "zsh=$ZSH_VERSION and=$((3 & 1))"')).text).toMatch(/zsh=\d\S* and=1/);
+			expect((await run(tool, "cat <<EOF\nR & D zsh=$ZSH_VERSION\nEOF")).text).toMatch(/R & D zsh=\d/);
+
+			const { result, text } = await run(tool, "sleep 20 & echo started");
+			const [job] = result.details?.backgroundJobs ?? [];
+			if (!job) throw new Error("expected the backgrounded sleep to be reported as a job");
+			expect(text).toContain(`proc://${job.id}`);
+			expect(manager.getJob(job.id)?.status).toBe("running");
+
+			// A quoted `<<word` opens no heredoc, so the launch after it is still seen.
+			const quoted = await run(tool, "echo '<<true'\nsleep 20 &\ntrue");
+			expect(quoted.result.details?.backgroundJobs).toHaveLength(1);
+		} finally {
+			manager.cancelAll();
+			await manager.dispose();
+			shellConfig.mockRestore();
+		}
+	});
 });
 
 describe("o2ctl never leaves the embedded shell", () => {

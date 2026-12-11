@@ -243,6 +243,8 @@ By default the tool path does not wrap commands in the user shell. Set `bash.use
 
 A line that names a session tool command or `o2ctl` is never wrapped: both exist only in the embedded shell, so `BashTool` passes `useUserShell: false` for it (for tool commands, the same name check that keeps such lines off PTYs and client terminals). The check reads the command text, so a name reached through a variable is not seen.
 
+A line that backgrounds a job with `&` is not wrapped either: the embedded shell's job controller is what publishes a `proc://` ID, and `executeBash()` attaches none to a user-shell run. `&&`, `|&`, the `&` of a redirection (`2>&1`, `&>log`), and a `&` in a heredoc body or `$((…))` do not count. This check also reads the command text, so a `&` in a comment keeps the line on the embedded shell.
+
 If `prefix` is configured, it wraps the command after any direnv unset prefix.
 
 The per-command child environment is then built by `buildNonInteractiveEnv()` (`src/exec/non-interactive-env.ts`), which layers non-interactive hardening defaults **under** the caller and direnv overrides:

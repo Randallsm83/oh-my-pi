@@ -523,6 +523,10 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 			// A quoted `<<word` opens no heredoc, so the launch after it is still seen.
 			const quoted = await run(tool, "echo '<<true'\nsleep 20 &\ntrue");
 			expect(quoted.result.details?.backgroundJobs).toHaveLength(1);
+
+			// A heredoc's delimiter need not be a plain name; its body's apostrophe must not hide the launch.
+			const heredoc = await run(tool, "cat <<'DOC-END'\nit's ready\nDOC-END\nsleep 20 & echo started");
+			expect(heredoc.result.details?.backgroundJobs).toHaveLength(1);
 		} finally {
 			manager.cancelAll();
 			await manager.dispose();

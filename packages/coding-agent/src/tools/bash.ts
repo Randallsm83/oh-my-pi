@@ -761,10 +761,11 @@ function invokedToolCommand(command: string, names: ReadonlySet<string>): string
 }
 
 /**
- * A heredoc from its `<<` (not the here-string `<<<`) through its closing line; group 1 is the opening
- * line. The delimiter is any word (`EOF`, `DOC-END`, `end.txt`), quoted or not.
+ * Group 1 keeps the opening line. Only one delimiter group participates (single-quoted,
+ * double-quoted or bare); the other two backreferences match empty strings.
  */
-const HEREDOC = /((?<!<)<<-?(?!<)[ \t]*\\?(['"]?)([^\s'"\\|&;<>()]+)\2[^\n]*\n)[\s\S]*?^\t*\3$/muy;
+const HEREDOC =
+	/((?<!<)<<-?(?!<)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([^\s'"\\|&;<>()]+))(?=[\s|&;<>()])[^\n]*\n)[\s\S]*?^\t*\2\3\4$/muy;
 const ARITHMETIC_EXPANSION = /\$\(\([^()]*\)\)/uy;
 
 /**

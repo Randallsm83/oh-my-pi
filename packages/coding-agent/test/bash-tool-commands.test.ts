@@ -513,6 +513,13 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 			expect((await run(tool, 'echo "zsh=$ZSH_VERSION" 2>&1')).text).toMatch(/zsh=\d/);
 			expect((await run(tool, 'echo "zsh=$ZSH_VERSION and=$((3 & 1))"')).text).toMatch(/zsh=\d\S* and=1/);
 			expect((await run(tool, "cat <<EOF\nR & D zsh=$ZSH_VERSION\nEOF")).text).toMatch(/R & D zsh=\d/);
+			for (const delimiter of ["'END DOC'", '"END DOC"']) {
+				const literal = await run(tool, `cat <<${delimiter}\n\nR & D\nEND DOC\necho "zsh=$ZSH_VERSION"`);
+				expect(literal.text).toMatch(/R & D\s+zsh=\d/);
+
+				const launch = await run(tool, `cat <<${delimiter}\n\nit's ready\nEND DOC\nsleep 20 & echo started`);
+				expect(launch.result.details?.backgroundJobs).toHaveLength(1);
+			}
 
 			const { result, text } = await run(tool, "sleep 20 & echo started");
 			const [job] = result.details?.backgroundJobs ?? [];

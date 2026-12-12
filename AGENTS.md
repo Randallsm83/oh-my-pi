@@ -12,6 +12,7 @@
   - `excludePathPrefixes` on path-scoped setting arrays (`skills.ignoredSkills`, `ttsr.disabledRules`).
   - Advisor notes delivered mid-run.
   - Stats attribution for mounted tools: `xd://` device calls in sessions recorded before upstream 19.1.0, and tool commands run inside a `bash` line since then (read from the result's `details.toolCommands`). Code: `packages/stats/src/parser.ts`, `packages/stats/src/db.ts`.
+  - On Windows, isolated tasks and `/wt` pass the physical source path to ovnfs. Use `checkoutSource` (`src/ovnfs/checkouts.ts:35`): Bun's `realpathSync` can keep a volume mount alias that ovnfs cannot open. Task checkout and initial capture must use the same path (`src/task/ovnfs.ts (253-259)`, `src/worktree/ovnfs.ts:117`).
 
 ## Architecture & Data Flow
 
@@ -98,8 +99,8 @@ bun --cwd=packages/coding-agent run build       # compiled binary → packages/c
 bun run gen:compat && bun run gen:models        # after KDL/catalog source edits; commit the generated files
 ```
 
-- **`check:rs`, `lint:rs` and `test:rs` skip themselves** unless the branch changed a Rust-affecting file (`*.rs`, `crates/`, `.cargo/`, Cargo/toolchain files) since its merge base with `upstream/main` or `origin/main`, committed or not. A green local `bun run check` may not have run clippy. They always run in GitHub Actions. Force a run with `OMP_FORCE_RUST_TASKS=1`; `CI` is not read.
-- **Regeneration duties, all CI-checked:**
+- **`check:rs`, `lint:rs` and `test:rs` skip themselves** unless the branch changed a Rust-affecting file (`*.rs`, `crates/`, `.cargo/`, Cargo/toolchain files) since its merge base with `upstream/main` or `origin/main`, committed or not. A green local `bun run check` may not have run clippy. `GITHUB_ACTIONS=true` bypasses the skip when a task is invoked; Fork CI invokes none of them. Force a local run with `OMP_FORCE_RUST_TASKS=1`; `CI` is not read (`scripts/run-rs-task.ts (128-134)`).
+- **Regeneration duties** (not checked by Fork CI):
   - after editing `Cargo.toml` or `Cargo.lock`, run `bun run gen:bazel-lock`
   - after `bun.lock` changes, run `bun run gen:nix`
 - Root `bun run build` builds every workspace (binary, natives, stats, relay, collab-web) and is heavy. Prefer the targeted builds above.
@@ -265,7 +266,7 @@ The smoke run also executes in `ci:test:smoke` and `scripts/install-tests/run-ci
   - `scripts/setup.ts`
   - `scripts/fix-changelogs.ts`
   - `scripts/merge-pr.ts`
-  - `.github/workflows/ci.yml`
+  - `.github/workflows/fork-ci.yml` (fork), `.github/workflows/ci.yml` (upstream)
 - **Config:**
   - `package.json`: scripts, workspace `catalog:` pins
   - `bunfig.toml`: exact, hoisted installs; 3-day minimum release age; `.md`/`.py`/`.lark` text loaders
@@ -281,7 +282,7 @@ The smoke run also executes in `ci:test:smoke` and `scripts/install-tests/run-ci
 - **Bun only.** `packageManager: bun@>=1.4.4`. The engines floor `>=1.4.4` is enforced at startup, and Nix, Docker and CI pin 1.4.5. Install with `bun install`, never npm or pnpm. Internal deps use `catalog:` versions.
 - **Type checking runs `bun check --no-script -p tsconfig.json`** per package through `check:types`. `check:ts` first runs `gen:prompts`, which writes gitignored `*.d.md.ts` typings for the prompt templates. There is no emit, and packages export `./src/*.ts` directly.
 - **Rust:** nightly pinned in `rust-toolchain.toml` (required by `#![feature(alloc_error_hook)]` and `[unstable]` cargo config). Edition 2024. CMake builds need Ninja. `test:rs` needs `cargo-nextest`.
-- **Bazel is used only in CI** (Rust validation and release addons). It pins its own nightly in `MODULE.bazel`, which differs from `rust-toolchain.toml`. Windows hosts can only build the `host` addon, through cargo/napi against VS Build Tools. `build-bindings.ts` finds VS cmake/ninja via vswhere.
+- **Upstream CI uses Bazel** for Rust validation and release addons. It pins its own nightly in `MODULE.bazel`, which differs from `rust-toolchain.toml`. Windows hosts can only build the `host` addon, through cargo/napi against VS Build Tools. `build-bindings.ts` finds VS cmake/ninja via vswhere.
 - **No git hooks:** the `lint-staged` config is inert. `prepare` only runs `gen:export-viewer` and `gen:relay-extension`.
 - **Line endings are LF** (`.gitattributes`), except `.cmd`/`.bat`.
 - **Linked `omp` launcher:** `packages/coding-agent/scripts/omp` runs bun from `~/.omp/.dev-cwd`, so foreign `bunfig.toml` preloads don't apply.
@@ -314,10 +315,9 @@ The smoke run also executes in `ci:test:smoke` and `scripts/install-tests/run-ci
 - **Tests must be full-suite safe:** no file-wide mutation of `Bun.*`, `process.platform` or env.
 - **Live-provider E2E** runs only with `E2E=1` (`packages/ai/test/oauth.ts` `e2eApiKey`). Local-server suites skip themselves when the server is absent.
 - **Platform:** more than 100 files `skipIf(process.platform === "win32")`. CI runs TS tests on Linux only.
-- **CI** (`.github/workflows/ci.yml`):
-  - **PRs:** `cargo deny`, `ci:check:full` (TS only), the TS buckets, smoke tests, install-method tests.
-  - **Non-PR events:** Rust validated via `bazelisk test //crates/...` plus clippy/rustfmt aspects.
-  - **Never run anywhere:** `packages/stats` tests, `metaharness`, most `scripts/*.test.ts`, and the Python tests.
+- **Fork CI** (`.github/workflows/fork-ci.yml`) runs on Ubuntu for pushes and PRs targeting `main` and manual runs on `main`. The inherited workflows, including `ci.yml`, are disabled on the fork.
+  - `ci:check:full` runs `check:ts`. The job compares native inputs against the upstream tag matching `packages/natives/package.json`. A difference fails the job rather than testing changed native code with a published addon.
+  - The same tag, not the PR base, determines which package `.test.ts` and `.test.tsx` files changed. Each non-deleted file, including changes under `packages/stats/test`, runs in its own Bun process. An empty selection, a failed command or a file with no passing tests fails the job.
 - **What earns a test.** Every test defends one externally observable contract and names the failure a consumer would see. Good targets:
   - computed transformations
   - distinct branches and boundaries

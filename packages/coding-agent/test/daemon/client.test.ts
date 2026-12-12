@@ -9,7 +9,7 @@ import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
 import { sessionDirForCwd } from "../../src/session/session-paths";
 import { daemonBuildId } from "../../src/daemon/build";
-import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient, probeDaemon, resumeDaemon } from "../../src/daemon/client";
 import {
 	daemonDbPath,
 	daemonEndpoint,
@@ -294,6 +294,26 @@ describe("daemon client upgrade deferral", () => {
 		}
 	});
 
+	it.skipIf(process.platform !== "win32")(
+		"reconnects after a deferred upgrade even without an event subscriber",
+		async () => {
+			const daemon = await scriptedDaemon([{ reexec: false, reason: "busy" }, { reexec: true }]);
+			vi.useFakeTimers();
+			try {
+				const connected = await daemonClient();
+				vi.advanceTimersByTime(5_000);
+				vi.useRealTimers();
+				await daemon.upgraded(2);
+				await waitFor(() => connected.welcome.daemon.build === daemonBuildId(), "idle upgrader to reconnect");
+				expect(await connected.request({ op: "ping" })).toEqual({ pid: process.pid, build: daemonBuildId() });
+			} finally {
+				vi.useRealTimers();
+				await closeDaemonClient();
+				await daemon.close();
+			}
+		},
+	);
+
 	it("does not ask again after a not-newer or no-exe refusal", async () => {
 		for (const reply of [
 			{ reexec: false, reason: "not-newer" },
@@ -317,6 +337,30 @@ describe("daemon client upgrade deferral", () => {
 });
 
 describe("daemon client", () => {
+	it("lets the upgrader launch first and resumes after the normal start deadline", async () => {
+		const daemon = await scriptedDaemon([]);
+		let now = Date.now();
+		const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+		const connect = vi.spyOn(IpcConnection, "connect").mockImplementationOnce(async () => {
+			// The old endpoint vanished after a slow shutdown. The next dial reaches the real listener.
+			now += 11_000;
+			throw Object.assign(new Error("daemon exiting"), { code: "ENOENT" });
+		});
+		try {
+			const peer = await resumeDaemon(() => {});
+			try {
+				expect(await peer.request({ op: "ping" })).toEqual({ pid: process.pid, build: "0.0.1+1" });
+				expect(await Bun.file(daemonLaunchClaimPath()).exists()).toBe(false);
+			} finally {
+				peer.close();
+			}
+		} finally {
+			connect.mockRestore();
+			clock.mockRestore();
+			await daemon.close();
+		}
+	});
+
 	it("talks to the successor when the old daemon disconnects just after welcome", async () => {
 		const daemon = await scriptedDaemon([], { handoverOnWelcome: true });
 		const dial = IpcConnection.connect.bind(IpcConnection);

@@ -1,19 +1,19 @@
-import { expect, it, setSystemTime } from "bun:test";
+import { expect, it } from "bun:test";
+import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { FileLock } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "../helpers/rejection";
 import type { ModuleClient, ModuleContext, ModuleTunnel } from "../../src/daemon/module";
 import { SessionLeasesModule } from "../../src/daemon/modules/session-leases";
 import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import type { MoveControl, SessionOwnerInfo } from "../../src/session/move-control";
+import { leaseOwnerPath } from "../../src/session/lease-recovery";
 
 // Different RPC connections can legitimately have the same PID and advertised session.
-// Their PIDs never name a live process, so a dropped connection releases its claims; low PIDs are kernel threads on Linux.
 const writer: ModuleClient = { connectionId: "writer", pid: 2 ** 31 - 1, session: "a", build: "test" };
 const other: ModuleClient = { ...writer, connectionId: "other" };
 const cli: ModuleClient = { ...writer, connectionId: "cli", pid: 2 ** 31 - 2 };
-// A writer in this test process stands for a live owner.
-const live: ModuleClient = { connectionId: "live", pid: process.pid, build: "test" };
 const profile = "/sessions";
 const paths = [
 	{ from: "/old", to: "/new" },
@@ -64,13 +64,15 @@ class ListenerTunnel implements ModuleTunnel {
 	}
 }
 
-function fixture(options?: { ackTimeoutMs?: number; graceMs?: number }) {
-	const module = new SessionLeasesModule(options);
-	const ctx = {} as ModuleContext;
+function fixture({ ackTimeoutMs, stateDir }: { ackTimeoutMs?: number; stateDir?: string } = {}) {
+	const module = new SessionLeasesModule({ ackTimeoutMs });
+	const ctx = { stateDir } as ModuleContext;
+	if (stateDir) module.init(ctx);
 	const room = module.open(ctx, { client: cli, unitId: "room", key: "room", scope: GLOBAL_SCOPE, params: {} });
 	const call = (client: ModuleClient, method: string, params: object) => module.call(ctx, method, params, client);
-	async function listen(client: ModuleClient) {
-		const channel = (await call(client, "listen", {})) as string;
+	async function listen(client: ModuleClient, recovery?: string, claims: object[] = []) {
+		const invitation = (await call(client, "listen", { recovery, claims })) as string | { channel: string };
+		const channel = typeof invitation === "string" ? invitation : invitation.channel;
 		const tunnel = new ListenerTunnel(client);
 		await room.attach(tunnel, channel);
 		return tunnel;
@@ -89,6 +91,99 @@ function fixture(options?: { ackTimeoutMs?: number; graceMs?: number }) {
 	const ack = (client: ModuleClient, p: Packet, error?: string) => call(client, "ack", { id: p.id, error });
 	return { call, module, room, listen, claim, begin, ack };
 }
+
+it("keeps a legacy writer or move busy, but hands off recoverable writers across a cold start", async () => {
+	using dir = TempDir.createSync("omp-lease-handoff-");
+	const secret = crypto.randomUUID();
+	const lock = FileLock.tryAcquire(leaseOwnerPath(dir.path(), secret));
+	const session = { id: "a", file: dir.join("a.jsonl"), cwd: dir.path() };
+	const claims = [
+		{ profile, key: "session:a", session },
+		{ profile, key: `publish:${path.resolve(session.file)}` },
+	];
+	try {
+		const successor = { ...writer, exe: [], sessionLeaseRecovery: true as const };
+		const old = fixture({ stateDir: dir.path() });
+		const tunnel = await old.listen(writer, secret);
+		expect(old.module.upgradeBlocker()).toBeUndefined();
+		for (const claim of claims) expect(await old.call(writer, "claim", claim)).toBe(true);
+		expect(old.module.upgradeBlocker()).toContain("successor");
+		expect(old.module.upgradeBlocker({ ...writer, exe: [] })).toContain("successor");
+		expect(old.module.upgradeBlocker(successor)).toBeUndefined();
+		tunnel.close();
+		expect(old.module.upgradeBlocker(successor)).toContain("reconnecting");
+		await old.listen(writer, secret);
+		expect(await old.call(writer, "claim", claims[0])).toBe(true);
+		expect(old.module.upgradeBlocker(successor)).toContain("multiple references");
+		await old.call(writer, "release", claims[0]);
+		expect(old.module.upgradeBlocker(successor)).toBeUndefined();
+		expect(await old.claim(other, "legacy")).toBe(true);
+		expect(old.module.upgradeBlocker(successor)).toContain("does not support recovery");
+		old.module.disconnected(other);
+		const move = await old.begin();
+		expect(old.module.upgradeBlocker(successor)).toContain("project move");
+		await old.call(cli, "endMove", move);
+		expect(await old.claim(writer, "unanswered")).toBe(true);
+
+		// No dispose/disconnect notification: the old daemon can die between any two requests.
+		const next = fixture({ stateDir: dir.path() });
+		expect(next.module.upgradeBlocker(successor)).toContain("recovering");
+		expect(await next.call(cli, "probe", { profile, ids: ["a", "b"] })).toEqual([true, false]);
+		for (const claim of claims) expect(await next.call(cli, "claim", claim)).toBe(false);
+		await expect(next.begin()).rejects.toThrow("recover");
+		await expect(next.listen(other, crypto.randomUUID(), claims)).rejects.toThrow("recover");
+		await expect(next.listen(other, secret, [...claims, { profile, key: "session:b" }])).rejects.toThrow("recover");
+		expect(await next.claim(other, "a")).toBe(false);
+		await next.listen(other, secret, claims);
+		expect(next.module.upgradeBlocker(successor)).toBeUndefined();
+		expect(await next.claim(cli, "unanswered")).toBe(true);
+		await next.call(cli, "release", { profile, key: "session:unanswered" });
+		const recovered = await next.begin();
+		expect(recovered.owners).toEqual([session]);
+		await next.call(cli, "endMove", recovered);
+		for (const claim of claims) await next.call(other, "release", claim);
+		const last = fixture({ stateDir: dir.path() });
+		for (const claim of claims) expect(await last.call(cli, "claim", claim)).toBe(true);
+	} finally {
+		lock.release();
+	}
+});
+
+it.if(process.platform === "win32")("keeps a live writer reserved when daemon directory casing differs", async () => {
+	using dir = TempDir.createSync("omp-Lease-");
+	const secret = crypto.randomUUID();
+	const writerDir = dir.path().replace("omp-Lease-", "omp-lEASE-");
+	const lock = FileLock.tryAcquire(leaseOwnerPath(writerDir, secret));
+	try {
+		const old = fixture({ stateDir: dir.path() });
+		await old.listen(writer, secret);
+		expect(await old.claim(writer, "a")).toBe(true);
+		const next = fixture({ stateDir: dir.path() });
+		expect(await next.claim(other, "a")).toBe(false);
+	} finally {
+		lock.release();
+	}
+});
+
+it("refuses to freeze a disconnected writer and keeps its keys reserved until the owner exits", async () => {
+	using dir = TempDir.createSync("omp-lease-orphan-");
+	const secret = crypto.randomUUID();
+	const lock = FileLock.tryAcquire(leaseOwnerPath(dir.path(), secret));
+	const f = fixture({ stateDir: dir.path() });
+	try {
+		await f.listen(writer, secret);
+		expect(await f.claim(writer, "a", true)).toBe(true);
+		const { token } = await f.begin();
+		f.module.disconnected(writer);
+		await expect(f.call(cli, "freeze", { token, ids: ["a"] })).rejects.toThrow("recovering");
+		await f.call(cli, "endMove", { token });
+		expect(await f.claim(other, "a")).toBe(false);
+	} finally {
+		lock.release();
+	}
+	expect(await f.claim(other, "a")).toBe(true);
+	expect((await f.begin()).owners).toEqual([]);
+});
 
 it("holds session IDs globally but limits reentry and release to the granted connection and profile", async () => {
 	const f = fixture();
@@ -214,9 +309,9 @@ it("fences new session writers, allows draining, and requires every phase ACK on
 	expect((await f.begin(other)).owners).toEqual(
 		["a", "b"].map(id => ({
 			id,
-			file: `/new/bucket/${id}`,
-			cwd: "/new",
-			directories: ["/older", "/new/src"],
+			file: path.normalize(`/new/bucket/${id}`),
+			cwd: path.normalize("/new"),
+			directories: ["/older", path.normalize("/new/src")],
 		})),
 	);
 });
@@ -337,50 +432,5 @@ it("orphaned committed publication retries failed adoption before thawing", asyn
 	await expect(f.begin(other)).rejects.toThrow("indeterminate");
 	await f.ack(writer, thaw);
 	await setImmediate();
-	expect((await f.begin(other)).owners[0].file).toBe("/new/bucket/a");
-});
-
-it("keeps a lost connection's claims for its live process alone until the grace ends, and frees an exited process's", async () => {
-	const f = fixture({ graceMs: 1_000 });
-	const child = Bun.spawn(["true"]);
-	await child.exited;
-	const exited: ModuleClient = { connectionId: "exited", pid: child.pid, build: "test" };
-	for (const id of ["a", "b"]) expect(await f.claim(live, id, true)).toBe(true);
-	expect(await f.claim(exited, "c")).toBe(true);
-	f.module.disconnected(live);
-	f.module.disconnected(exited);
-	expect(await f.call(cli, "probe", { profile, ids: ["a", "b", "c"] })).toEqual([true, true, false]);
-	expect(await f.claim(cli, "a")).toBe(false);
-	// A move must not count on a writer that is reconnecting.
-	const { token, owners } = await f.begin();
-	expect(owners.map(owner => owner.id).sort()).toEqual(["a", "b"]);
-	await expect(f.call(cli, "freeze", { token, ids: ["a"] })).rejects.toThrow("no move listener");
-	await f.call(cli, "endMove", { token });
-	expect(await f.claim({ ...live, connectionId: "reconnected" }, "a")).toBe(true);
-	setSystemTime(Date.now() + 2_000);
-	try {
-		// "a" belongs to the new connection now; "b" was never taken back.
-		expect(await f.claim(cli, "a")).toBe(false);
-		expect(await f.claim(cli, "b")).toBe(true);
-	} finally {
-		setSystemTime();
-	}
-});
-
-it("hands live claims to the next daemon image for their process to take back, once", async () => {
-	using dir = TempDir.createSync("omp-session-leases-");
-	const context = { stateDir: dir.path() } as ModuleContext;
-	const before = fixture();
-	await before.module.init(context);
-	expect(await before.claim(live, "a", true)).toBe(true);
-	await before.module.dispose();
-	const after = fixture();
-	await after.module.init(context);
-	expect(await after.call(cli, "probe", { profile, ids: ["a"] })).toEqual([true]);
-	expect(await after.claim(cli, "a")).toBe(false);
-	expect(await after.claim(live, "a")).toBe(true);
-	// The handoff is consumed: a later image starts without it.
-	const later = fixture();
-	await later.module.init(context);
-	expect(await later.call(cli, "probe", { profile, ids: ["a"] })).toEqual([false]);
+	expect((await f.begin(other)).owners[0].file).toBe(path.normalize("/new/bucket/a"));
 });

@@ -357,6 +357,7 @@ class Daemon {
 
 	async #attach(state: DaemonConnection, request: Extract<DaemonRequest, { op: "attach" }>): Promise<void> {
 		const unit = await this.#units.attachable(request.unit);
+		if (this.#closing) throw new Error("Daemon is restarting");
 		const tunnel = new ConnectionTunnel(state.client, state.connection);
 		const result: DaemonResults["attach"] = { unit };
 		state.connection.send(JSON.stringify({ id: request.id, ok: true, result }));
@@ -436,7 +437,7 @@ class Daemon {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
-		const blocker = this.#units.upgradeBlocker();
+		const blocker = this.#units.upgradeBlocker(hello.client);
 		if (blocker) {
 			logger.warn("Daemon upgrade deferred: a module cannot hand its state to the next image", {
 				...blocker,

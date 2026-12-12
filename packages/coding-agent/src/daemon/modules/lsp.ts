@@ -27,6 +27,7 @@ import {
 	type LspIdentitySplit,
 	type LspServerParams,
 	lspInstanceKey,
+	MUX_DIAGNOSTIC_WAIT_METHOD,
 	MUX_RESTART_METHOD,
 	MUX_SERVER_EXIT_STDERR_BYTES,
 	MUX_SERVER_EXITED_METHOD,
@@ -214,6 +215,7 @@ class Session {
 	readonly workspaceFolders = new Map<string, unknown>();
 	readonly forwardedIds = new Map<LspJsonRpcId, LspJsonRpcId>();
 	readonly pendingClientRequests = new Map<string, ClientRequestPending>();
+	diagnosticWaits = 0;
 	initialized = false;
 	closed = false;
 	lastActivity = Date.now();
@@ -358,8 +360,22 @@ class LspServerUnit implements ModuleUnit {
 		return [this.#child.pid];
 	}
 
-	busy(): boolean {
-		return this.#sessions.size > 0;
+	busy(reason?: "upgrade"): boolean {
+		if (reason !== "upgrade") return this.#sessions.size > 0;
+		if (!this.#initializedSent) return true;
+		// Count live clients' requests, not abandoned requests awaiting a cancellation response.
+		for (const session of this.#sessions) {
+			if (
+				!session.initialized ||
+				session.framer.hasPending ||
+				session.diagnosticWaits > 0 ||
+				session.forwardedIds.size > 0 ||
+				session.pendingClientRequests.size > 0
+			) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void {
@@ -499,6 +515,14 @@ class LspServerUnit implements ModuleUnit {
 		}
 		const request = hasRequestId(message);
 		switch (message.method) {
+			case MUX_DIAGNOSTIC_WAIT_METHOD:
+				if (!request) {
+					if (!isRecord(message.params)) return;
+					if (message.params.active === true) session.diagnosticWaits++;
+					else if (message.params.active === false && session.diagnosticWaits > 0) session.diagnosticWaits--;
+					return;
+				}
+				break;
 			case MUX_RESTART_METHOD:
 				if (!request) {
 					this.#stopReason ??= "restart requested";

@@ -28,6 +28,7 @@ import {
 	getActiveClients,
 	getClientForFile,
 	getOrCreateClient,
+	holdDiagnosticWait,
 	isRustAnalyzerClient,
 	type LspServerStatus,
 	openEditedDocuments,
@@ -622,6 +623,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							continue;
 						}
 						const client = await getClientForFile(serverConfig, this.session.cwd, resolved, signal);
+						using _diagnostics = holdDiagnosticWait(client);
 						// Sync open dependencies, then make the server compute the target's
 						// diagnostics against current disk state. A report cached from an earlier
 						// call cannot be trusted: a dependency OMP never opened may have changed.
@@ -1551,6 +1553,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			const rustWorkspaceWait =
 				needsProjectIndex && isRustAnalyzerServer && targetFile !== null && hasRustWorkspaceAncestor(targetFile);
 
+			using _diagnostics = action === "code_actions" ? holdDiagnosticWait(client) : undefined;
 			let reconciledFromDisk = false;
 			if (targetFile) {
 				reconciledFromDisk = await reconcileFileFromDisk(client, targetFile, signal);

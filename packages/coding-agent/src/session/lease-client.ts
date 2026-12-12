@@ -1,12 +1,14 @@
 import * as fs from "node:fs";
 import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+import { FileLock } from "@oh-my-pi/pi-natives";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
-import { daemonDir, daemonEndpoint } from "../daemon/paths";
-import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
+import { daemonDir, daemonEndpoint, moduleStateDir } from "../daemon/paths";
+import { DAEMON_DIR_ENV, DAEMON_RECOVERY_TIMEOUT_MS, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
+import { hasLeaseReservations, leaseOwnerPath } from "./lease-recovery";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
@@ -17,7 +19,7 @@ export type LeaseRequest =
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
 export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
 export type LeaseWorkerInput =
-	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string }
+	| { type: "init"; replies: MessagePort; state: Int32Array; dir: string; tcp?: string; recovery: string }
 	| ({ type: "request" } & LeaseRequest)
 	| { type: "ack"; id: string; error?: string };
 export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveControl } | { type: "lost"; error: string };
@@ -26,7 +28,10 @@ export type LeaseWorkerEvent = { type: "control"; id: string; control: MoveContr
 // dedicated reply port and futex do not pump user code inside a storage mutation.
 class LeaseBridge {
 	readonly #worker: Worker;
-	readonly #state = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, connection lost, handoff wait ms]
+	readonly #state = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT)); // [reply counter, link state, handoff wait ms]
+	readonly #recovery = crypto.randomUUID();
+	readonly #ownerPath = leaseOwnerPath(moduleStateDir(SESSION_LEASES_KIND), this.#recovery);
+	#owner?: FileLock;
 	readonly #replies: MessagePort;
 	#controls: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -51,7 +56,14 @@ class LeaseBridge {
 		this.#worker.addEventListener("close", () => this.close());
 		this.#worker.addEventListener("error", () => this.close());
 		this.#worker.postMessage(
-			{ type: "init", replies: port2, state: this.#state, dir, tcp } satisfies LeaseWorkerInput,
+			{
+				type: "init",
+				replies: port2,
+				state: this.#state,
+				dir,
+				tcp,
+				recovery: this.#recovery,
+			} satisfies LeaseWorkerInput,
 			[port2],
 		);
 	}
@@ -76,89 +88,77 @@ class LeaseBridge {
 		}
 	}
 
-	/**
-	 * Shut the worker and its connection. The daemon keeps this process's claims for it a while
-	 * (`SessionLeasesModule.disconnected`, or the next daemon image), so every lease held through
-	 * this bridge goes back to the offline queue, keeps writing, and is claimed again through the
-	 * next bridge.
-	 */
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
 		Atomics.store(this.#state, 1, 1);
 		if (bridges.get(this.endpoint) === this) bridges.delete(this.endpoint);
+		this.#owner?.release();
+		if (this.#owner && process.platform !== "win32") fs.rmSync(this.#ownerPath, { force: true });
 		this.#replies.close();
 		this.#worker.terminate();
-		for (const lease of heldKeys.values()) {
-			if (lease.client !== this) continue;
-			lease.client = undefined;
-			watchOffline(lease, this.endpoint);
-		}
 		// Do not invent a thaw on transport loss: the coordinator might already
 		// have published paths this realm has not received.
 	}
 
-	/** The daemon connection is gone; its claims wait in the daemon for this process to take them back. */
+	/** A replacement daemon can still restore claims while the link is recovering (2). */
 	get lost(): boolean {
-		return Atomics.load(this.#state, 1) !== 0;
+		return Atomics.load(this.#state, 1) === 1;
 	}
 
-	/**
-	 * One synchronous request. A daemon that does not answer in time stalls the endpoint (see
-	 * {@link stalled}); a connection lost before or during the request does not. Either way the bridge
-	 * closes, a probe throws, and anything else gets the offline answer. A refusal on a live connection throws.
-	 */
+	assertConnected(): void {
+		// Keep the normal append path IPC-free. Only a daemon handoff parks the synchronous writer.
+		if (Atomics.load(this.#state, 1) === 0) return;
+		if (!waitPast(this.#state, 1, 2, DAEMON_RECOVERY_TIMEOUT_MS)) {
+			this.close();
+			throw new Error("Session lease recovery timed out");
+		}
+		if (this.lost) throw new Error("Session lease daemon connection was lost");
+	}
+
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
-		if (this.lost) return this.#offline(request);
-		const seen = Atomics.load(this.#state, 0);
 		Atomics.store(this.#state, 2, 0);
+		this.assertConnected();
+		if (request.method === "claim" && !this.#owner) {
+			if (process.platform !== "win32")
+				fs.mkdirSync(moduleStateDir(SESSION_LEASES_KIND), { recursive: true, mode: 0o700 });
+			this.#owner = FileLock.tryAcquire(this.#ownerPath);
+			if (!this.#owner.acquired) throw new Error("Could not reserve session lease owner");
+		}
+		const seen = Atomics.load(this.#state, 0);
 		this.#worker.postMessage({ type: "request", ...request } satisfies LeaseWorkerInput);
-		if (!waitPast(this.#state, seen, 10_000)) {
+		if (!waitPast(this.#state, 0, seen, 10_000)) {
 			const handoff = Atomics.load(this.#state, 2);
-			if (!handoff || !waitPast(this.#state, seen, handoff)) {
-				// A claim the daemon still grants on this connection stays this process's to take back.
+			if (!handoff || !waitPast(this.#state, 0, seen, handoff)) {
+				// A grant can race the timeout. Closing also relinquishes the owner's recovery lock.
 				this.close();
 				const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
 				stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
-				if (request.method === "probe") throw new Error("Session lease probe timed out");
-				logger.warn("Session lease request timed out; continuing without the daemon", {
-					method: request.method,
-					retryInMs: delayMs,
-				});
-				return null;
+				throw new Error(`Session lease ${request.method} timed out`);
 			}
 		}
 		stalls.delete(this.endpoint);
 		const reply: LeaseReply | undefined = receiveMessageOnPort(this.#replies)?.message;
-		if (reply && !("error" in reply)) return reply.result;
-		// The worker flags a lost connection before it replies, so a failure on a live one is a refusal.
-		if (reply && !this.lost) throw new Error(reply.error);
-		return this.#offline(request);
-	}
-
-	/** Answer `request` without the daemon after its connection was lost; held claims go back to the offline queue. */
-	#offline(request: LeaseRequest): null {
-		this.close();
-		if (request.method === "probe") throw new Error("Session lease daemon connection was lost");
-		logger.warn("Session lease daemon connection was lost; continuing without the daemon", {
-			method: request.method,
-		});
-		return null;
+		if (!reply) {
+			this.close();
+			throw new Error("Session lease daemon connection was lost");
+		}
+		if ("error" in reply) throw new Error(reply.error);
+		return reply.result;
 	}
 }
 
 /**
- * Wait until `state[0]` moves past `seen`; false once `timeoutMs` passes first. The worker counts a reply before it
- * notifies, so the previous request's notify can wake this wait before any reply to this one: "ok" alone does not
- * mean the word changed.
+ * Wait for the shared word to change, not just a notification. A late notify from the previous
+ * reply or recovery can wake the next wait before its own result is ready.
  */
-function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
+function waitPast(state: Int32Array, index: number, seen: number, timeoutMs: number): boolean {
 	const deadline = performance.now() + timeoutMs;
 	for (;;) {
-		if (Atomics.load(state, 0) !== seen) return true;
+		if (Atomics.load(state, index) !== seen) return true;
 		const left = deadline - performance.now();
 		if (left <= 0) return false;
-		Atomics.wait(state, 0, seen, left);
+		Atomics.wait(state, index, seen, left);
 	}
 }
 
@@ -168,11 +168,6 @@ const STALL_MAX_MS = 60_000;
 /** Endpoints whose daemon did not answer in time, and when a bridge may talk to each again. */
 const stalls = new Map<string, { retryAt: number; delayMs: number }>();
 
-/** Whether `endpoint`'s daemon recently left a request unanswered; until it may be asked again, claims stay offline. */
-function stalled(endpoint: string): boolean {
-	return Date.now() < (stalls.get(endpoint)?.retryAt ?? 0);
-}
-
 function daemonTarget() {
 	const tcp = process.env[DAEMON_TCP_ENV];
 	const socket = daemonEndpoint();
@@ -180,16 +175,20 @@ function daemonTarget() {
 }
 
 function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
-	if (stalled(endpoint)) return undefined;
+	if (Date.now() < (stalls.get(endpoint)?.retryAt ?? 0)) throw new Error("Session lease daemon recently timed out");
 	const existing = bridges.get(endpoint);
 	if (existing && !existing.lost) return existing;
-	// A lost bridge stays registered until the host handles its worker's `lost` event; a request
-	// before then would fail (and fence offline enrollment) on a connection that is already gone.
+	// A lost bridge can still be registered until the host handles its worker's `lost` event.
 	existing?.close();
 	// The test runner must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
-	// No daemon to probe; avoid even creating a thread in an offline Unix process.
-	if (!tcp && process.platform !== "win32" && !fs.lstatSync(socket, { throwIfNoEntry: false })) return undefined;
+	if (
+		!tcp &&
+		process.platform !== "win32" &&
+		!fs.lstatSync(socket, { throwIfNoEntry: false }) &&
+		!hasLeaseReservations()
+	)
+		return undefined;
 	const client = new LeaseBridge(endpoint, daemonDir(), tcp);
 	bridges.set(endpoint, client);
 	return client;
@@ -250,10 +249,7 @@ function enrollOffline(client: LeaseBridge): void {
 	stopEmptyRetry();
 }
 
-/**
- * The endpoint's bridge after enrolling its offline claims. Enrollment can lose the bridge (a restarting
- * daemon refused the claim), so it is resolved again for the caller's own request.
- */
+/** Enrollment can lose the bridge. Existing grants stay fenced on it; new requests need a live bridge. */
 function enrolledBridge(target = daemonTarget()): LeaseBridge | undefined {
 	const client = bridge(target);
 	if (!client || !offline.size) return client;
@@ -281,11 +277,6 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 		}, 500).unref();
 }
 
-/** Hand `lease` to the offline queue when its bridge lost the connection, before the host sees the worker's event. */
-function recoverLost(lease: HeldLease): void {
-	if (lease.client?.lost) lease.client.close();
-}
-
 function assertProfile(profile: string): void {
 	const failed = failedProfiles.get(profile);
 	if (failed) throw failed.values().next().value!.error;
@@ -301,7 +292,7 @@ export function claimLease(
 	let held = heldKeys.get(key);
 	if (held) {
 		if (!share || !held.share || held.profile !== profile) return null;
-		recoverLost(held);
+		held.client?.assertConnected();
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
 		held.refs++;
 		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
@@ -321,8 +312,8 @@ export function claimLease(
 	let released = false;
 	return {
 		assertHeld: () => {
-			recoverLost(claim);
 			assertProfile(profile);
+			claim.client?.assertConnected();
 		},
 		release: () => {
 			if (released) return;
@@ -336,8 +327,14 @@ export function claimLease(
 				failed.delete(claim);
 				if (!failed.size) failedProfiles.delete(profile);
 			}
-			// A lost connection's claims expire in the daemon unless this process takes them back.
-			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
+			if (!claim.client) return;
+			try {
+				claim.client.request({ method: "release", params: { profile, key } });
+			} catch (error) {
+				// Recovery may fail while release waits. Only terminal loss makes remote cleanup unnecessary.
+				if (!claim.client.lost) throw error;
+				claim.client.close();
+			}
 		},
 	};
 }
@@ -348,7 +345,6 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 	const key = `session:${session.id}`;
 	const held = heldKeys.get(key);
 	if (!held?.session || held.profile !== profile) throw new Error(`No ownership claim on ${session.id}`);
-	recoverLost(held);
 	if (!held.client) {
 		enrolledBridge();
 		assertProfile(profile);
@@ -378,9 +374,7 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	if (!ids.length) return report;
 	let remote: boolean[] | undefined;
 	let failed = false;
-	// A daemon that just left a request unanswered may hold any of them.
-	if (stalled(daemonTarget().endpoint)) failed = true;
-	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
+	if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
 			const client = enrolledBridge();
 			const result = client?.request({ method: "probe", params: { profile, ids } });

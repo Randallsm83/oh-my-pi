@@ -1,0 +1,61 @@
+name: Fork CI
+
+on:
+   push:
+      branches: [main]
+   pull_request:
+      branches: [main]
+   workflow_dispatch:
+
+permissions:
+   contents: read
+
+concurrency:
+   group: fork-ci-${{ github.ref }}
+   cancel-in-progress: true
+
+jobs:
+   check:
+      if: github.repository == 'Randallsm83/oh-my-pi' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+      runs-on: ubuntu-24.04
+      timeout-minutes: 15
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+           with:
+              persist-credentials: false
+         - uses: ./.github/actions/bun-install
+         - name: Lint, format and type-check TypeScript
+           run: bun run ci:check:full
+         - name: Verify release baseline and install matching Linux addon
+           shell: bash
+           run: |
+              version=$(node -p "require('./packages/natives/package.json').version")
+              git fetch --no-tags --depth=1 https://github.com/can1357/oh-my-pi.git "refs/tags/v$version"
+              # A published addon cannot test fork changes to its Rust sources.
+              git diff --exit-code --stat FETCH_HEAD HEAD -- crates .cargo Cargo.toml Cargo.lock rust-toolchain.toml \
+                packages/natives scripts/{bazel-natives,host-detect,stamp-native-version}.ts
+              git diff --name-only -z --diff-filter=d FETCH_HEAD HEAD -- 'packages/*/test/*.test.ts' 'packages/*/test/*.test.tsx' > "$RUNNER_TEMP/fork-tests"
+              archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP" "@oh-my-pi/pi-natives-linux-x64@$version")
+              tar -xzf "$RUNNER_TEMP/$archive" -C packages/natives/native --strip-components=1 package/pi_natives.linux-x64.node
+         - name: Ensure zsh tests run
+           run: |
+              if ! command -v zsh; then
+                sudo apt-get update -qq
+                sudo apt-get install -y --no-install-recommends zsh
+              fi
+         - name: Run each fork test file in its own Bun process
+           shell: bash
+           env:
+              PI_TEST_RUNTIME: "1"
+           run: |
+              test -s "$RUNNER_TEMP/fork-tests" || { echo "::error::No fork tests found"; exit 1; }
+              while IFS= read -r -d '' file; do
+                echo "Testing $file"
+                package=${file%%/test/*}
+                (cd "$package" && bun test --timeout 30000 --only-failures "./${file#"$package"/}" </dev/null) 2>&1 \
+                  | sed -E 's/\x1b\[[0-9;]*m//g' | tee "$RUNNER_TEMP/bun-test.log"
+                grep -Eq '^[[:space:]]*[1-9][0-9]* pass[[:space:]]*$' "$RUNNER_TEMP/bun-test.log" || {
+                  echo "::error::No passing tests in $file"
+                  exit 1
+                }
+              done < "$RUNNER_TEMP/fork-tests"

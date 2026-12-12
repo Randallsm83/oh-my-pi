@@ -466,37 +466,38 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// component) still appears here. Distinguish "configured" from
 			// "started" (have a live in-process client) so callers cannot mistake
 			// presence-on-PATH for a working server.
-			const startedClients = getActiveClients();
+			const startedClients = getActiveClients(this.session.cwd);
 			const startedByConfigName = new Map<string, LspServerStatus>();
 			// getActiveClients() reports `name = client.config.command` (the
 			// unresolved binary name from defaults.json), so match against
 			// `serverConfig.command`, not the resolved path.
 			for (const [name, serverConfig] of Object.entries(config.servers)) {
-				const matched = startedClients.find(c => c.name === serverConfig.command);
+				const matched = startedClients.find(c => !c.workspaceRoot && c.name === serverConfig.command);
 				if (matched) startedByConfigName.set(name, matched);
 			}
 
 			const lines: string[] = [];
-			if (configuredNames.length === 0) {
+			const scoped = startedClients.filter(client => client.workspaceRoot);
+			const label = (name: string, started: LspServerStatus) => {
+				const state =
+					started.status === "ready" && started.progress ? `indexing: ${started.progress}` : started.status;
+				const split = started.identitySplit ? `; ${describeIdentitySplit(started.identitySplit)}` : "";
+				return `${name} (${state}${split})`;
+			};
+			if (configuredNames.length === 0 && scoped.length === 0) {
 				lines.push("No language servers configured for this project");
 			} else {
 				const labelled = await Promise.all(
 					configuredNames.map(async name => {
 						const started = startedByConfigName.get(name);
-						if (started) {
-							const state =
-								started.status === "ready" && started.progress
-									? `indexing: ${started.progress}`
-									: started.status;
-							const split = started.identitySplit ? `; ${describeIdentitySplit(started.identitySplit)}` : "";
-							return `${name} (${state}${split})`;
-						}
+						if (started) return label(name, started);
 						const serverConfig = config.servers[name]!;
 						const command = serverConfig.resolvedCommand ?? serverConfig.command;
 						const proxyError = await probeRustupProxy(command, signal);
 						return proxyError ? `${name} (unusable: ${proxyError})` : `${name} (configured, not started)`;
 					}),
 				);
+				for (const client of scoped) labelled.push(label(`${client.name} @ ${client.workspaceRoot}`, client));
 				lines.push(`Language servers: ${labelled.join(", ")}`);
 				lines.push(
 					"  note: 'configured, not started' means the binary resolves on PATH but no request has spawned it yet; 'ready' means a client process is live for this cwd; 'indexing' means it is live but still importing or indexing the project, so its diagnostics may be missing.",
@@ -874,11 +875,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// language servers and hit the wall-clock timeout. A server only has
 			// something useful to say about a rename if it understands one of the
 			// affected file extensions.
-			const allLspServers = getLspServers(config);
-			const relevantNames = new Set<string>();
+			const relevant = new Map<string, ServerConfig>();
 			const collectRelevant = (filePath: string) => {
-				for (const [name] of getLspServersForFile(config, filePath)) {
-					relevantNames.add(name);
+				for (const [name, server] of getLspServersForFile(config, filePath)) {
+					if (!relevant.has(name)) relevant.set(name, server);
 				}
 			};
 			collectRelevant(source);
@@ -887,7 +887,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				collectRelevant(uriToFile(pair.oldUri));
 				collectRelevant(uriToFile(pair.newUri));
 			}
-			const servers = allLspServers.filter(([name]) => relevantNames.has(name));
+			const servers = [...relevant];
 			const respondingServers = new Set<string>();
 			const perServerEdits: Array<{ serverName: string; edit: WorkspaceEdit }> = [];
 			const serverNotes: string[] = [];
@@ -1537,7 +1537,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			[serverName, serverConfig] = [selected.name, selected.config];
 			const { client } = selected;
 			unsupportedNotes = selected.skipped;
-			const targetFile = resolvedFile ? await workspaceDocumentPath(client.cwd, resolvedFile) : null;
+			const targetFile = resolvedFile ? await workspaceDocumentPath(this.session.cwd, resolvedFile) : null;
 			const isRustAnalyzerServer = isRustAnalyzerClient(client) || serverName === "rust-analyzer";
 			const isProjectIndexed = PROJECT_INDEXED_ACTIONS.has(action);
 			const isCrossFile = isProjectIndexed || action === "code_actions";

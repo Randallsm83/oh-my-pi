@@ -1,6 +1,15 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import { $which, isRecord, logger, pathIsWithin, pathIsWithinLexical, type WhichOptions } from "@oh-my-pi/pi-utils";
+import {
+	$which,
+	isRecord,
+	logger,
+	pathIsWithin,
+	pathIsWithinLexical,
+	resolveEquivalentPath,
+	type WhichOptions,
+} from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import type { ClaudePluginRoot } from "../discovery/helpers";
 import {
@@ -21,9 +30,8 @@ export interface LspConfig {
 	/**
 	 * Servers whose root markers are not in the session cwd itself. Inside the cwd (a monorepo
 	 * package whose `package.json` or `go.mod` sits in a subdirectory), each joins `servers` the
-	 * first time a file is looked up below a directory holding one of its markers. Files outside
-	 * the cwd get the servers their nearest marker directory has markers for, resolved from PATH only:
-	 * a project the agent merely touches is not trusted to supply binaries the way the session cwd is.
+	 * first time a file is looked up below a directory holding one of its markers. Separate
+	 * checkouts don't activate session-wide servers. External files resolve binaries from PATH only.
 	 */
 	nested?: NestedServers;
 	/** Servers a project marker called for whose binary does not resolve, with the command looked up. */
@@ -35,15 +43,16 @@ export interface LspConfig {
 /** Servers with no root marker in the session cwd; see {@link LspConfig.nested}. */
 interface NestedServers {
 	cwd: string;
+	physicalCwd: string;
 	/** Not yet activated by a file inside `cwd`; activation moves each into {@link LspConfig.servers}. */
 	servers: Record<string, ServerConfig>;
-	/** Every nested server, resolved per project for files outside `cwd`. */
+	/** Every nested server, resolved separately for other checkouts and external files. */
 	candidates: Readonly<Record<string, ServerConfig>>;
-	/** Servers of each marker directory outside `cwd`, built on its first lookup. */
+	/** Servers of each external marker directory, built on its first lookup. */
 	external: Map<string, ProjectServers>;
 }
 
-/** The nested servers a project outside the session cwd has a root marker for, split by whether the binary resolves. */
+/** Servers of a separate project, split by whether the binary resolves. */
 interface ProjectServers {
 	servers: Record<string, ServerConfig>;
 	unresolved: Record<string, ServerConfig>;
@@ -127,6 +136,7 @@ function normalizeServerConfig(name: string, config: RawServerConfig): ServerCon
 
 	return {
 		...config,
+		workspaceRoot: undefined,
 		command,
 		args,
 		fileTypes,
@@ -550,7 +560,13 @@ export function loadConfig(cwd: string, policy: LspSourcePolicy = DEFAULT_LSP_SO
 	return {
 		servers,
 		idleTimeoutMs,
-		nested: { cwd, servers: nested, candidates: { ...nested }, external: new Map() },
+		nested: {
+			cwd,
+			physicalCwd: resolveEquivalentPath(cwd, { resolveWindowsMounts: true }),
+			servers: nested,
+			candidates: { ...nested },
+			external: new Map(),
+		},
 		unresolved,
 		policy,
 	};
@@ -561,21 +577,28 @@ function isInside(filePath: string, cwd: string): boolean {
 	return pathIsWithinLexical(path.resolve(cwd), path.resolve(filePath));
 }
 
-/**
- * The nearest directory from `filePath` upward that holds one of `markers`, or
- * null when none does. Files inside `cwd` stop below it (it lacks the markers,
- * or the server would not be nested); files outside it search to the filesystem root.
- */
-function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): string | null {
+/** Stop below the session cwd, or include the checkout root but never inherit markers from its parent. */
+function nestedRootMarkerDir(filePath: string, boundary: string, markers: string[], inclusive = false): string | null {
 	let dir = path.dirname(path.resolve(filePath));
-	const stop = isInside(dir, cwd) ? path.resolve(cwd) : null;
+	const stop = path.resolve(boundary);
 	while (dir !== stop) {
 		if (hasRootMarkers(dir, markers)) return dir;
 		const parent = path.dirname(dir);
 		if (parent === dir) return null;
 		dir = parent;
 	}
-	return null;
+	return inclusive && hasRootMarkers(dir, markers) ? dir : null;
+}
+
+/** A package marker selects the server; the nearest separate Git checkout owns its workspace. */
+function fileCheckout(config: LspConfig, filePath: string) {
+	const nested = config.nested;
+	if (!nested) return { file: filePath };
+	const file = resolveEquivalentPath(filePath, { throughMissing: true, resolveWindowsMounts: true });
+	const root = nestedRootMarkerDir(file, nested.physicalCwd, [".git"]);
+	if (!root || isInside(nested.physicalCwd, root) || pathIsWithin(root, os.homedir())) return { file };
+	const localBinaries = config.policy?.localBinaries === true && isInside(root, nested.physicalCwd);
+	return { file, workspaceRoot: { path: root, localBinaries } };
 }
 
 /**
@@ -584,12 +607,12 @@ function nestedRootMarkerDir(filePath: string, cwd: string, markers: string[]): 
  */
 function activateNestedServers(config: LspConfig, filePath: string): void {
 	const nested = config.nested;
-	if (!nested || !isInside(filePath, nested.cwd)) return;
+	if (!nested || !isInside(filePath, nested.physicalCwd)) return;
 	const activated: Record<string, ServerConfig> = {};
 	let projectDir: string | undefined;
 	for (const [name, serverConfig] of Object.entries(nested.servers)) {
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
-		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
+		const markerDir = nestedRootMarkerDir(filePath, nested.physicalCwd, serverConfig.rootMarkers);
 		if (!markerDir) continue;
 		delete nested.servers[name];
 		const resolved = resolveCommand(
@@ -609,37 +632,44 @@ function activateNestedServers(config: LspConfig, filePath: string): void {
 	Object.assign(config.servers, activated);
 }
 
-/** The servers of the project at `markerDir`, outside the session cwd, resolved from PATH on first use. */
-function projectServers(nested: NestedServers, markerDir: string): ProjectServers {
-	let project = nested.external.get(markerDir);
+/** Physical containment keeps the same binary policy through a junction and its target. */
+function projectServers(nested: NestedServers, markerDir: string, local: boolean): ProjectServers {
+	const key = local ? `local:${markerDir}` : markerDir;
+	let project = nested.external.get(key);
 	if (project) return project;
 	project = { servers: {}, unresolved: {} };
 	for (const name in nested.candidates) {
 		const serverConfig = nested.candidates[name];
 		if (!hasRootMarkers(markerDir, serverConfig.rootMarkers)) continue;
-		// No local roots: `.venv/bin` or `node_modules/.bin` of an arbitrary directory never runs.
-		const resolved = resolveCommand(serverConfig.command, markerDir, { localRoots: [] });
+		const resolved = resolveCommand(serverConfig.command, markerDir, {
+			localRoots: local ? [markerDir, nested.cwd] : [],
+		});
 		if (resolved) project.servers[name] = { ...serverConfig, resolvedCommand: resolved };
 		else project.unresolved[name] = serverConfig;
 	}
 	selectTypescriptServer(project.servers, markerDir);
-	nested.external.set(markerDir, project);
+	nested.external.set(key, project);
 	return project;
 }
 
-/**
- * For a file outside the session cwd, each nested server that claims it with the project its
- * nearest root marker names (null when no directory above the file holds one). Empty for files inside the cwd.
- */
-function externalProjects(config: LspConfig, filePath: string): Array<[string, ServerConfig, ProjectServers | null]> {
+/** Per-project candidates, independent of any servers activated in the session checkout. */
+function externalProjects(
+	config: LspConfig,
+	filePath: string,
+	workspaceRoot?: ServerConfig["workspaceRoot"],
+): Array<[string, ServerConfig, ProjectServers | null]> {
 	const nested = config.nested;
-	if (!nested || isInside(filePath, nested.cwd)) return [];
+	if (!nested || (!workspaceRoot && isInside(filePath, nested.physicalCwd))) return [];
 	const projects: Array<[string, ServerConfig, ProjectServers | null]> = [];
 	for (const name in nested.candidates) {
 		const serverConfig = nested.candidates[name];
 		if (!serverHandlesFile(serverConfig, filePath)) continue;
-		const markerDir = nestedRootMarkerDir(filePath, nested.cwd, serverConfig.rootMarkers);
-		projects.push([name, serverConfig, markerDir === null ? null : projectServers(nested, markerDir)]);
+		const markerDir = workspaceRoot
+			? nestedRootMarkerDir(filePath, workspaceRoot.path, serverConfig.rootMarkers, true)
+			: nestedRootMarkerDir(filePath, nested.physicalCwd, serverConfig.rootMarkers);
+		const project =
+			markerDir === null ? null : projectServers(nested, markerDir, workspaceRoot?.localBinaries ?? false);
+		projects.push([name, serverConfig, project]);
 	}
 	return projects;
 }
@@ -715,15 +745,25 @@ export function getIdleTimeoutMs(cwd: string): number | undefined {
  * Returns servers sorted with primary (non-linter) servers first.
  */
 export function getServersForFile(config: LspConfig, filePath: string): Array<[string, ServerConfig]> {
-	activateNestedServers(config, filePath);
+	const nested = config.nested;
+	const { file, workspaceRoot } = fileCheckout(config, filePath);
+	if (!workspaceRoot) activateNestedServers(config, file);
 	const matches = new Map<string, ServerConfig>();
 	for (const [name, serverConfig] of Object.entries(config.servers)) {
-		if (serverHandlesFile(serverConfig, filePath)) matches.set(name, serverConfig);
+		if (!serverHandlesFile(serverConfig, filePath)) continue;
+		// Don't let a previously activated package supply a different checkout's server.
+		if (workspaceRoot && nested?.candidates[name]) continue;
+		// A session-only server can still support other folders via workspace notifications.
+		if (workspaceRoot && nestedRootMarkerDir(file, workspaceRoot.path, serverConfig.rootMarkers, true)) {
+			matches.set(name, { ...serverConfig, workspaceRoot });
+		} else {
+			matches.set(name, serverConfig);
+		}
 	}
 	// A file outside the cwd is served by its own project's servers, never another project's.
-	for (const [name, , project] of externalProjects(config, filePath)) {
+	for (const [name, , project] of externalProjects(config, file, workspaceRoot)) {
 		const server = project?.servers[name];
-		if (server) matches.set(name, server);
+		if (server) matches.set(name, workspaceRoot ? { ...server, workspaceRoot } : server);
 	}
 
 	// Sort: primary servers (non-linters) first, then linters
@@ -749,13 +789,14 @@ export function describeMissingServers(config: LspConfig, filePath: string): str
 	const missingMarker = (name: string, serverConfig: ServerConfig) =>
 		`${name}: no ${serverConfig.rootMarkers.join(", ")} in the file's directory or its parents`;
 	const nested = config.nested;
-	if (nested && isInside(filePath, nested.cwd)) {
+	const { file, workspaceRoot } = fileCheckout(config, filePath);
+	if (nested && !workspaceRoot && isInside(file, nested.physicalCwd)) {
 		for (const name in nested.servers) {
 			const serverConfig = nested.servers[name];
 			if (serverHandlesFile(serverConfig, filePath)) reasons.push(missingMarker(name, serverConfig));
 		}
 	}
-	for (const [name, serverConfig, project] of externalProjects(config, filePath)) {
+	for (const [name, serverConfig, project] of externalProjects(config, file, workspaceRoot)) {
 		if (!project) reasons.push(missingMarker(name, serverConfig));
 		else if (project.unresolved[name]) reasons.push(`${name}: \`${serverConfig.command}\` not found on PATH`);
 	}

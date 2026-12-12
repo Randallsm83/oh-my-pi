@@ -142,10 +142,8 @@ describe("session worktree helpers (real git and ovnfs checkouts)", () => {
 		git(repo, "commit", "-q", "-m", "init");
 		// Under the git settings `/wt` makes linked git worktrees even where ovnfs is installed.
 		settings.git = Settings.isolated({ "ovnfs.path": "/nonexistent/ovnfs" });
-		const command = path.join(root, "ovnfs");
-		await Bun.write(command, "#!/bin/sh\n");
-		await fs.chmod(command, 0o755);
-		settings.ovnfs = Settings.isolated({ "ovnfs.path": command });
+		// Discovery needs a real executable even on Windows. The daemon and socket are stubbed below.
+		settings.ovnfs = Settings.isolated({ "ovnfs.path": process.execPath });
 		const checkouts = new Map<string, { name: string; path: string; source: string; created: string }>();
 		vi.spyOn(daemon, "startDaemon").mockResolvedValue({ socket: path.join(root, "ovnfs.sock") });
 		vi.spyOn(daemon, "runningDaemon").mockResolvedValue({ socket: path.join(root, "ovnfs.sock") });

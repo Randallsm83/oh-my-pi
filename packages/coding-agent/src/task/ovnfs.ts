@@ -33,7 +33,14 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { callOvnfs, checkoutStem, type NewReply, newCheckout, removeCheckout } from "../ovnfs/checkouts";
+import {
+	callOvnfs,
+	checkoutSource,
+	checkoutStem,
+	type NewReply,
+	newCheckout,
+	removeCheckout,
+} from "../ovnfs/checkouts";
 import { OvnfsError, socketFeatures } from "../ovnfs/client";
 import { startDaemon } from "../ovnfs/daemon";
 import { type CheckoutRecord, OVNFS_CHECKOUT_FILE, releaseOvnfsCheckout } from "../ovnfs/task-record";
@@ -243,12 +250,13 @@ export function ovnfsWorkspace(command: string, session?: string): OpenWorkspace
 		// deleted only after removal is confirmed.
 		let recorded = false;
 		try {
+			const dir = await checkoutSource(repoRoot);
 			await startDaemon(command);
 			const record: CheckoutRecord = { command, checkout };
 			await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify(record));
 			recorded = true;
-			const reply = await newCheckout(command, { dir: repoRoot, name: checkout, session });
-			const capture = await startingCapture(command, repoRoot, reply);
+			const reply = await newCheckout(command, { dir, name: checkout, session });
+			const capture = await startingCapture(command, dir, reply);
 			return new OvnfsWorkspace(reply.checkout.path, baseDir, command, checkout, session, capture);
 		} catch (err) {
 			// `exists` refused the name: that checkout predates this attempt, so

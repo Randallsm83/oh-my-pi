@@ -1,10 +1,14 @@
 import { expect, it } from "bun:test";
+import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { FileLock } from "@oh-my-pi/pi-natives";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "../helpers/rejection";
 import type { ModuleClient, ModuleContext, ModuleTunnel } from "../../src/daemon/module";
 import { SessionLeasesModule } from "../../src/daemon/modules/session-leases";
 import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import type { MoveControl, SessionOwnerInfo } from "../../src/session/move-control";
+import { leaseOwnerPath } from "../../src/session/lease-recovery";
 
 // Different RPC connections can legitimately have the same PID and advertised session.
 const writer: ModuleClient = { connectionId: "writer", pid: 24, session: "a", build: "test" };
@@ -60,13 +64,15 @@ class ListenerTunnel implements ModuleTunnel {
 	}
 }
 
-function fixture(ackTimeoutMs?: number) {
+function fixture(ackTimeoutMs?: number, stateDir?: string) {
 	const module = new SessionLeasesModule(ackTimeoutMs);
-	const ctx = {} as ModuleContext;
+	const ctx = { stateDir } as ModuleContext;
+	if (stateDir) module.init(ctx);
 	const room = module.open(ctx, { client: cli, unitId: "room", key: "room", scope: GLOBAL_SCOPE, params: {} });
 	const call = (client: ModuleClient, method: string, params: object) => module.call(ctx, method, params, client);
-	async function listen(client: ModuleClient) {
-		const channel = (await call(client, "listen", {})) as string;
+	async function listen(client: ModuleClient, recovery?: string, claims: object[] = []) {
+		const invitation = (await call(client, "listen", { recovery, claims })) as string | { channel: string };
+		const channel = typeof invitation === "string" ? invitation : invitation.channel;
 		const tunnel = new ListenerTunnel(client);
 		await room.attach(tunnel, channel);
 		return tunnel;
@@ -85,6 +91,87 @@ function fixture(ackTimeoutMs?: number) {
 	const ack = (client: ModuleClient, p: Packet, error?: string) => call(client, "ack", { id: p.id, error });
 	return { call, module, room, listen, claim, begin, ack };
 }
+
+it("keeps a legacy writer or move busy, but hands off recoverable writers across a cold start", async () => {
+	using dir = TempDir.createSync("omp-lease-handoff-");
+	const secret = crypto.randomUUID();
+	const lock = FileLock.tryAcquire(leaseOwnerPath(dir.path(), secret));
+	const session = { id: "a", file: dir.join("a.jsonl"), cwd: dir.path() };
+	const claims = [
+		{ profile, key: "session:a", session },
+		{ profile, key: `publish:${path.resolve(session.file)}` },
+	];
+	try {
+		const successor = { ...writer, exe: [], sessionLeaseRecovery: true as const };
+		const old = fixture(undefined, dir.path());
+		await old.listen(writer, secret);
+		for (const claim of claims) expect(await old.call(writer, "claim", claim)).toBe(true);
+		expect(old.module.blocksUpgrade()).toBe(true);
+		expect(old.module.blocksUpgrade(successor)).toBe(false);
+		await old.claim(other, "legacy");
+		expect(old.module.blocksUpgrade(successor)).toBe(true);
+		old.module.disconnected(other);
+		const move = await old.begin();
+		expect(old.module.blocksUpgrade(successor)).toBe(true);
+		await old.call(cli, "endMove", move);
+		await old.claim(writer, "unanswered");
+
+		// No dispose/disconnect notification: the old daemon can die between any two requests.
+		const next = fixture(undefined, dir.path());
+		expect(next.module.blocksUpgrade(successor)).toBe(true);
+		expect(await next.call(cli, "probe", { profile, ids: ["a", "b"] })).toEqual([true, false]);
+		for (const claim of claims) expect(await next.call(cli, "claim", claim)).toBe(false);
+		await expect(next.begin()).rejects.toThrow("recover");
+		await expect(next.listen(other, crypto.randomUUID(), claims)).rejects.toThrow("recover");
+		await expect(next.listen(other, secret, [...claims, { profile, key: "session:b" }])).rejects.toThrow("recover");
+		expect(await next.claim(other, "a")).toBe(false);
+		await next.listen(other, secret, claims);
+		expect(next.module.blocksUpgrade(successor)).toBe(false);
+		expect(await next.claim(cli, "unanswered")).toBe(true);
+		await next.call(cli, "release", { profile, key: "session:unanswered" });
+		const recovered = await next.begin();
+		expect(recovered.owners).toEqual([session]);
+		await next.call(cli, "endMove", recovered);
+		for (const claim of claims) await next.call(other, "release", claim);
+		const last = fixture(undefined, dir.path());
+		for (const claim of claims) expect(await last.call(cli, "claim", claim)).toBe(true);
+	} finally {
+		lock.release();
+	}
+});
+
+it.if(process.platform === "win32")("keeps a live writer reserved when daemon directory casing differs", async () => {
+	using dir = TempDir.createSync("omp-Lease-");
+	const secret = crypto.randomUUID();
+	const writerDir = dir.path().replace("omp-Lease-", "omp-lEASE-");
+	const lock = FileLock.tryAcquire(leaseOwnerPath(writerDir, secret));
+	try {
+		const old = fixture(undefined, dir.path());
+		await old.listen(writer, secret);
+		expect(await old.claim(writer, "a")).toBe(true);
+		const next = fixture(undefined, dir.path());
+		expect(await next.claim(other, "a")).toBe(false);
+	} finally {
+		lock.release();
+	}
+});
+
+it("releases disconnected reservations once the owning process is gone", async () => {
+	using dir = TempDir.createSync("omp-lease-orphan-");
+	const secret = crypto.randomUUID();
+	const lock = FileLock.tryAcquire(leaseOwnerPath(dir.path(), secret));
+	const f = fixture(undefined, dir.path());
+	try {
+		await f.listen(writer, secret);
+		await f.claim(writer, "a");
+		f.module.disconnected(writer);
+		expect(await f.claim(other, "a")).toBe(false);
+	} finally {
+		lock.release();
+	}
+	expect(await f.claim(other, "a")).toBe(true);
+	expect((await f.begin()).owners).toEqual([]);
+});
 
 it("holds session IDs globally but limits reentry and release to the granted connection and profile", async () => {
 	const f = fixture();
@@ -210,9 +297,9 @@ it("fences new session writers, allows draining, and requires every phase ACK on
 	expect((await f.begin(other)).owners).toEqual(
 		["a", "b"].map(id => ({
 			id,
-			file: `/new/bucket/${id}`,
-			cwd: "/new",
-			directories: ["/older", "/new/src"],
+			file: path.normalize(`/new/bucket/${id}`),
+			cwd: path.normalize("/new"),
+			directories: ["/older", path.normalize("/new/src")],
 		})),
 	);
 });
@@ -333,5 +420,5 @@ it("orphaned committed publication retries failed adoption before thawing", asyn
 	await expect(f.begin(other)).rejects.toThrow("indeterminate");
 	await f.ack(writer, thaw);
 	await setImmediate();
-	expect((await f.begin(other)).owners[0].file).toBe("/new/bucket/a");
+	expect((await f.begin(other)).owners[0].file).toBe(path.normalize("/new/bucket/a"));
 });

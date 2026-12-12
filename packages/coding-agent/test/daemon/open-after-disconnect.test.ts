@@ -7,9 +7,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { DaemonModule, ModuleUnit } from "../../src/daemon/module";
-import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
+import { lspModule } from "../../src/daemon/modules/lsp";
+import { DAEMON_DIR_ENV, GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import { DaemonStore } from "../../src/daemon/store";
 import { type UnitConnection, UnitTable } from "../../src/daemon/units";
+import { encodeMessageFrame } from "../../src/jsonrpc/message-framing";
+import { waitForDiagnostics, waitForRebuiltDiagnostics } from "../../src/lsp/diagnostics";
+import type { LspClient } from "../../src/lsp/types";
 
 const KIND = "gated";
 const LEASE_GRACE_MS = 60_000;
@@ -22,8 +26,14 @@ afterEach(async () => {
 });
 
 /** A unit table whose one module's `open` waits for `finishOpen()`; `released` lists the clients its unit released. */
-async function startTable() {
+async function startTable(busy: ModuleUnit["busy"] = () => false, ...modules: DaemonModule[]) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-open-lease-"));
+	const previousDir = process.env[DAEMON_DIR_ENV];
+	process.env[DAEMON_DIR_ENV] = dir;
+	cleanups.push(() => {
+		if (previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
+		else process.env[DAEMON_DIR_ENV] = previousDir;
+	});
 	const store = DaemonStore.open(path.join(dir, "daemon.db"));
 	const gate = Promise.withResolvers<void>();
 	const released: string[] = [];
@@ -39,7 +49,7 @@ async function startTable() {
 				label: "gated",
 				pids: () => [],
 				ready: Promise.resolve(),
-				busy: () => false,
+				busy,
 				attach() {},
 				released: client => void released.push(client.connectionId),
 				async stop(reason: string) {
@@ -51,7 +61,7 @@ async function startTable() {
 	};
 	const table = new UnitTable({
 		store,
-		modules: [module],
+		modules: [module, ...modules],
 		resumed: false,
 		leaseGraceMs: LEASE_GRACE_MS,
 		onLivenessChange() {},
@@ -69,7 +79,7 @@ async function startTable() {
 		table.disconnected(client);
 		return Date.now();
 	};
-	return { table, finishOpen: () => gate.resolve(), released, unit, disconnect };
+	return { table, module, dir, finishOpen: () => gate.resolve(), released, unit, disconnect };
 }
 
 function connection(): UnitConnection & { closed: boolean } {
@@ -108,5 +118,160 @@ describe("daemon open after its connection closed", () => {
 		table.release(creator, created.lease!);
 		expect(unit().leases).toBe(0);
 		expect(unit().idleAt).toBeGreaterThanOrEqual(closedAt + LEASE_GRACE_MS);
+	});
+});
+
+describe("daemon upgrade deferral", () => {
+	it("waits for creation and busy work, not an idle client's open lease or watch", async () => {
+		let busy = false;
+		const { table, module, finishOpen } = await startTable(() => busy);
+		const client = connection();
+		table.watch(client);
+		const opening = table.open(client, OPEN);
+		expect(table.blocksUpgrade()).toBe(true);
+		finishOpen();
+		await opening;
+		expect(table.blocksUpgrade()).toBe(false);
+		busy = true;
+		expect(table.blocksUpgrade()).toBe(true);
+		busy = false;
+		module.blocksUpgrade = () => true;
+		expect(table.blocksUpgrade()).toBe(true);
+	});
+
+	it("does not interrupt a module whose busy check fails", async () => {
+		const { table, finishOpen } = await startTable(() => {
+			throw new Error("activity unavailable");
+		});
+		finishOpen();
+		await table.open(connection(), OPEN);
+		expect(table.blocksUpgrade()).toBe(true);
+	});
+
+	it("waits for both targeted and module-wide RPCs, including a rejected call", async () => {
+		const { table, module, finishOpen } = await startTable();
+		const client = connection();
+		finishOpen();
+		const { unit } = await table.open(client, OPEN);
+		const targeted = Promise.withResolvers<void>();
+		const global = Promise.withResolvers<void>();
+		module.call = (_context, method) => (method === "targeted" ? targeted : global).promise;
+		const first = table.call(client, { op: "call", module: KIND, method: "targeted", unit: unit.id });
+		expect(table.blocksUpgrade()).toBe(true);
+		const second = table.call(client, { op: "call", module: KIND, method: "global" });
+		targeted.resolve();
+		await first;
+		expect(table.blocksUpgrade()).toBe(true);
+		global.reject(new Error("call failed"));
+		await expect(second).rejects.toThrow("call failed");
+		expect(table.blocksUpgrade()).toBe(false);
+	});
+
+	it("allows an idle LSP tunnel but waits for initialization, framed requests and push diagnostics", async () => {
+		const { table, dir } = await startTable(undefined, lspModule);
+		const client = connection();
+		const { unit } = await table.open(client, {
+			kind: lspModule.kind,
+			scope: { kind: "project", dir },
+			key: "test",
+			params: {
+				command: process.execPath,
+				args: ["run", path.join(import.meta.dir, "../fixtures/fake-language-server.ts")],
+				cwd: dir,
+				spawnEnv: { PATH: process.env.PATH ?? "" },
+			},
+		});
+		let send!: (chunk: Uint8Array) => void;
+		let close!: () => void;
+		let reply = Promise.withResolvers<string>();
+		await table.attach(unit.id, undefined, {
+			client: client.client,
+			start(onData, onClose) {
+				send = onData;
+				close = onClose;
+			},
+			send(data) {
+				reply.resolve(typeof data === "string" ? data : new TextDecoder().decode(data));
+				return true;
+			},
+			async drained() {},
+			close: () => close(),
+		});
+		send(encodeMessageFrame({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }));
+		expect(table.blocksUpgrade()).toBe(true);
+		expect(await reply.promise).toContain("fake-language-server");
+		expect(table.blocksUpgrade()).toBe(true);
+		send(encodeMessageFrame({ jsonrpc: "2.0", method: "initialized", params: {} }));
+		expect(table.blocksUpgrade()).toBe(false);
+
+		reply = Promise.withResolvers<string>();
+		const frame = encodeMessageFrame({
+			jsonrpc: "2.0",
+			id: 2,
+			method: "fake/echo",
+			params: { value: "finished", hold: true },
+		});
+		send(frame.subarray(0, -1));
+		expect(table.blocksUpgrade()).toBe(true);
+		send(frame.subarray(-1));
+		expect(table.blocksUpgrade()).toBe(true);
+		send(encodeMessageFrame({ jsonrpc: "2.0", method: "fake/release" }));
+		expect(await reply.promise).toContain("finished");
+		expect(table.blocksUpgrade()).toBe(false);
+
+		// Push-only servers leave no outstanding request while the tool waits for a report.
+		const lsp = {
+			proc: {
+				sharedMux: true,
+				stdin: {
+					write(data: Uint8Array) {
+						send(data);
+						return data.byteLength;
+					},
+					flush() {},
+				},
+			},
+			writeQueue: Promise.resolve(),
+			diagnostics: new Map(),
+			diagnosticsVersion: 0,
+		} as unknown as LspClient;
+		const uri = "file:///test.ts";
+		const report = waitForDiagnostics(lsp, uri, { expectedDocumentVersion: 1 });
+		await lsp.writeQueue;
+		expect(table.blocksUpgrade()).toBe(true);
+
+		const cancel = new AbortController();
+		const rebuild = waitForRebuiltDiagnostics(lsp, uri, {
+			version: 1,
+			sinceSeq: 0,
+			timeoutMs: 5_000,
+			signal: cancel.signal,
+		});
+		lsp.diagnostics.set(uri, { diagnostics: [], version: 1 });
+		expect(await report).toEqual([]);
+		await lsp.writeQueue;
+		expect(table.blocksUpgrade()).toBe(true);
+		cancel.abort();
+		await expect(rebuild).rejects.toThrow();
+		await lsp.writeQueue;
+		expect(table.blocksUpgrade()).toBe(false);
+		close();
+	});
+
+	it("protects a running session process but honors passive service survival across a Unix re-exec", async () => {
+		const { table, dir } = await startTable();
+		const { unit } = await table.open(connection(), {
+			kind: "proc",
+			scope: GLOBAL_SCOPE,
+			key: "job",
+			proc: { application: process.execPath, args: ["-e", "await Bun.stdin.text()"], env: {}, cwd: dir, pty: false },
+			policy: { survive: "exec" },
+		});
+		expect(unit.state).toBe("running");
+		expect(table.blocksUpgrade()).toBe(true);
+		await table.mode({ op: "mode", unit: unit.id, mode: "persist" });
+		expect(table.blocksUpgrade()).toBe(process.platform === "win32");
+		await table.stop({ op: "stop", unit: unit.id, timeoutMs: 1_000 });
+		expect(table.blocksUpgrade()).toBe(false);
 	});
 });

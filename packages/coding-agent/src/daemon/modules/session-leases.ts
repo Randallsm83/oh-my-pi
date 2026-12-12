@@ -1,15 +1,16 @@
 import * as path from "node:path";
 import { errorMessage, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { LeaseReservations } from "../../session/lease-recovery";
 import {
 	type MoveControl,
 	type ProjectPathMove,
-	remapMovePath,
+	remapSessionOwner,
 	SESSION_LEASES_CAPABILITY,
 	SESSION_LEASES_KIND,
 	type SessionOwnerInfo,
 } from "../../session/move-control";
 import type { DaemonModule, ModuleClient, ModuleContext, ModuleOpen, ModuleTunnel, ModuleUnit } from "../module";
-import type { UnitPolicy } from "../protocol";
+import type { DaemonHello, UnitPolicy } from "../protocol";
 
 const POLICY: UnitPolicy = { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" };
 const ACK_TIMEOUT_MS = 30_000;
@@ -42,6 +43,7 @@ interface Move {
 interface Listener {
 	client: ModuleClient;
 	invitation?: string;
+	recovery?: string;
 	tunnel?: ModuleTunnel;
 	pending: Map<string, (error?: string) => void>;
 }
@@ -104,12 +106,27 @@ export class SessionLeasesModule implements DaemonModule {
 	readonly #moves = new Map<string, Move>();
 	readonly #listeners = new Map<string, Listener>();
 	readonly #invitations = new Map<string, Listener>();
+	#recovery?: LeaseReservations;
+	#unavailable = false;
 
 	constructor(private readonly ackTimeoutMs = ACK_TIMEOUT_MS) {}
 
-	/** An upgrade must not invalidate live journals' claims or thaw an in-progress project move. */
-	blocksUpgrade(): boolean {
-		return this.#claims.size !== 0 || this.#moves.size !== 0;
+	init(context: ModuleContext): void {
+		// Module init errors are logged by the core, not fatal to the daemon. Never serve an empty claim table.
+		this.#unavailable = true;
+		this.#recovery = new LeaseReservations(context.stateDir);
+		this.#unavailable = false;
+	}
+
+	/** A project move cannot be reconstructed from the writers alone. */
+	blocksUpgrade(successor?: DaemonHello["client"]): boolean {
+		if (this.#unavailable || this.#moves.size || this.#recovery?.waiting) return true;
+		if (this.#claims.size && successor?.sessionLeaseRecovery !== true) return true;
+		for (const lease of this.#claims.values()) {
+			const listener = this.#listeners.get(lease.owner);
+			if (!listener?.recovery || !listener.tunnel || lease.refs !== 1) return true;
+		}
+		return false;
 	}
 
 	policy(): UnitPolicy {
@@ -166,18 +183,41 @@ export class SessionLeasesModule implements DaemonModule {
 	}
 
 	async call(_ctx: ModuleContext, method: string, raw: unknown, client: ModuleClient): Promise<unknown> {
+		if (this.#unavailable) throw new Error("Session lease recovery state is unavailable");
 		if (!isRecord(raw)) throw new Error(`Invalid ${this.kind}.${method} parameters`);
 		const owner = client.connectionId;
 		if (method === "listen") {
 			let listener = this.#listeners.get(owner);
 			if (!listener) {
-				listener = { client, pending: new Map() };
+				let recovery: string | undefined;
+				if (raw.recovery !== undefined) {
+					if (!nonempty(raw.recovery) || !Array.isArray(raw.claims) || !this.#recovery) {
+						throw new Error("Invalid session lease recovery request");
+					}
+					const claims = new Map<string, Lease>();
+					for (const item of raw.claims) {
+						if (
+							!isRecord(item) ||
+							!nonempty(item.key) ||
+							!nonempty(item.profile) ||
+							(item.session !== undefined && !sessionInfo(item.session, item.key)) ||
+							this.#claims.has(item.key) ||
+							claims.has(item.key) ||
+							this.#moves.size
+						)
+							throw new Error("Cannot recover session leases during a move or ownership conflict");
+						claims.set(item.key, { owner, profile: item.profile, refs: 1, session: item.session });
+					}
+					recovery = this.#recovery.resume(raw.recovery, claims);
+					for (const [key, lease] of claims) this.#claims.set(key, lease);
+				}
+				listener = { client, recovery, pending: new Map() };
 				this.#listeners.set(owner, listener);
 			}
 			if (listener.invitation) this.#invitations.delete(listener.invitation);
 			listener.invitation = crypto.randomUUID();
 			this.#invitations.set(listener.invitation, listener);
-			return listener.invitation;
+			return listener.recovery ? { channel: listener.invitation } : listener.invitation;
 		}
 		if (method === "ack") {
 			if (!nonempty(raw.id) || (raw.error !== undefined && typeof raw.error !== "string")) {
@@ -202,9 +242,18 @@ export class SessionLeasesModule implements DaemonModule {
 				if (!Array.isArray(raw.ids) || !raw.ids.every(id => typeof id === "string")) {
 					throw new Error("Invalid session ids");
 				}
-				return raw.ids.map(id => this.#claims.has(`session:${id}`) || this.#reservations.has(`session:${id}`));
+				return raw.ids.map(id => {
+					const key = `session:${id}`;
+					return this.#claims.has(key) || this.#reservations.has(key) || !!this.#recovery?.has(key);
+				});
 			}
 			if (method === "beginMove") {
+				if (this.#recovery?.waiting) throw new Error("Cannot move a project while writers recover");
+				for (const lease of this.#claims.values()) {
+					const listener = this.#listeners.get(lease.owner);
+					if (listener?.recovery && !listener.tunnel)
+						throw new Error("Cannot move a project while writers recover");
+				}
 				if (fence) throw this.#fenceError(fence);
 				const move: Move = {
 					token: crypto.randomUUID(),
@@ -229,8 +278,12 @@ export class SessionLeasesModule implements DaemonModule {
 			}
 			const lease = this.#claims.get(key);
 			const reentrant = lease?.owner === owner && lease.profile === profile;
+			const recovery = this.#listeners.get(owner)?.recovery;
 			if (method === "release") {
-				if (reentrant && --lease.refs === 0) this.#claims.delete(key);
+				if (reentrant && lease.refs === 1) {
+					if (recovery) this.#recovery!.release(key, profile, recovery);
+					this.#claims.delete(key);
+				} else if (reentrant) lease.refs--;
 				return;
 			}
 			if (raw.session !== undefined && !sessionInfo(raw.session, key)) {
@@ -257,6 +310,8 @@ export class SessionLeasesModule implements DaemonModule {
 				lease.refs++;
 				if (raw.session) lease.session = raw.session;
 			} else {
+				if (this.#recovery?.has(key)) return false;
+				if (recovery) this.#recovery!.grant(key, profile, recovery);
 				this.#claims.set(key, { owner, profile, refs: 1, session: raw.session });
 			}
 			return true;
@@ -413,13 +468,7 @@ export class SessionLeasesModule implements DaemonModule {
 				for (const id of p.ids) {
 					const lease = this.#claims.get(`session:${id}`);
 					if (lease?.owner !== owner || !lease.session) continue;
-					const s = lease.session;
-					lease.session = {
-						id: s.id,
-						file: remapMovePath(s.file, paths),
-						cwd: s.cwd && remapMovePath(s.cwd, paths),
-						directories: s.directories?.map(d => remapMovePath(d, paths)),
-					};
+					lease.session = remapSessionOwner(lease.session, paths);
 				}
 			}),
 		);
@@ -492,7 +541,11 @@ export class SessionLeasesModule implements DaemonModule {
 			listener.tunnel = undefined;
 			tunnel?.close();
 		}
-		for (const [key, lease] of this.#claims) if (lease.owner === owner) this.#claims.delete(key);
+		for (const [key, lease] of this.#claims) {
+			if (lease.owner !== owner) continue;
+			if (listener?.recovery) this.#recovery!.disconnected(key, lease.profile, listener.recovery);
+			this.#claims.delete(key);
+		}
 		for (const move of this.#moves.values()) {
 			const participant = move.participants.get(owner);
 			if (participant) {

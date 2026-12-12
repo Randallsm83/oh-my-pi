@@ -34,6 +34,8 @@ export const DAEMON_OUTPUT_PATTERN_FLAGS = "mu";
 export const DAEMON_RESUME_LEASE_GRACE_MS = 15_000;
 /** Env var overriding {@link DAEMON_RESUME_LEASE_GRACE_MS} (milliseconds) in the daemon; for tests. */
 export const DAEMON_RESUME_LEASE_GRACE_ENV = "OMP_DAEMON_RESUME_LEASE_GRACE_MS";
+/** Maximum pause for a synchronous writer while its worker recovers ownership. */
+export const DAEMON_RECOVERY_TIMEOUT_MS = 30_000;
 /** How long an idle daemon (no connection, no unit holding it) lingers before it exits. */
 export const DAEMON_IDLE_EXIT_GRACE_MS = 3_000;
 /** Env var overriding {@link DAEMON_IDLE_EXIT_GRACE_MS} (milliseconds) in the daemon; documented in `docs/environment-variables.md`. */
@@ -54,6 +56,8 @@ export interface DaemonHello {
 		build: string;
 		/** Command that re-enters the client's build (`resolveCliEntryCmd()`); the daemon re-execs it on `upgrade`. */
 		exe: string[];
+		/** The advertised executable can restore outstanding journal reservations. */
+		sessionLeaseRecovery?: true;
 		session?: string;
 		project?: string;
 	};

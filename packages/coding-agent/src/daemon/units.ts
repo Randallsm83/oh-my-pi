@@ -29,6 +29,7 @@ import {
 	DAEMON_PTY_ROWS,
 	type DaemonCompletionEvent,
 	type DaemonEvent,
+	type DaemonHello,
 	type DaemonLogs,
 	type DaemonOp,
 	type DaemonResults,
@@ -502,6 +503,8 @@ export class UnitTable {
 	readonly #byIdentity = new Map<string, UnitEntry>();
 	/** In-flight creations, so concurrent opens of one identity converge. */
 	readonly #starting = new Map<string, Promise<UnitEntry>>();
+	/** In-flight module calls and explicit process restarts, including gaps without a live unit. */
+	#activeCalls = 0;
 	readonly #leases = new Map<string, { entry: UnitEntry; connection: UnitConnection }>();
 	readonly #connectionLeases = new Map<string, Set<string>>();
 	readonly #watchers = new Set<UnitConnection>();
@@ -531,9 +534,23 @@ export class UnitTable {
 		return caps;
 	}
 
-	/** Whether a module still owns live state it cannot transfer to the next daemon image. */
-	blocksUpgrade(): boolean {
-		for (const module of this.#modules.values()) if (module.blocksUpgrade?.()) return true;
+	/** Work a planned replacement would interrupt. Idle connections and leases alone are not work. */
+	blocksUpgrade(successor?: DaemonHello["client"]): boolean {
+		for (const module of this.#modules.values()) if (module.blocksUpgrade?.(successor)) return true;
+		if (this.#starting.size > 0 || this.#activeCalls > 0) return true;
+		for (const entry of this.#units.values()) {
+			const { state, policy, owner } = entry.snapshot;
+			if (isTerminal(state)) continue;
+			if (entry.moduleRuntime && (state !== "ready" || this.#busy(entry, "upgrade"))) return true;
+			// Unix re-exec honors passive services' survival policy. Windows shuts down all but detached processes.
+			if (
+				entry.procRuntime &&
+				policy.survive !== "detached" &&
+				(process.platform === "win32" || policy.hold === "leases" || owner !== undefined)
+			) {
+				return true;
+			}
+		}
 		return false;
 	}
 
@@ -887,19 +904,21 @@ export class UnitTable {
 		if (!module?.call) throw new Error(`Daemon module ${operation.module} has no calls`);
 		let target: { snapshot: UnitSnapshot; unit: ModuleUnit } | undefined;
 		let entry: UnitEntry | undefined;
-		if (operation.unit !== undefined) {
-			entry = this.#resolve(operation.unit);
-			await entry.ready;
-			const unit = entry.moduleRuntime?.unit;
-			if (entry.snapshot.kind !== module.kind || !unit) {
-				throw new Error(`Unit ${entry.snapshot.id} is not a ${module.kind} unit`);
-			}
-			target = { snapshot: copySnapshot(entry.snapshot), unit };
-			entry.lastUsed = Date.now();
-			entry.moduleRuntime!.calls++;
-			this.#evaluateIdle(entry);
-		}
+		this.#activeCalls++;
 		try {
+			if (operation.unit !== undefined) {
+				const candidate = this.#resolve(operation.unit);
+				await candidate.ready;
+				const runtime = candidate.moduleRuntime;
+				if (candidate.snapshot.kind !== module.kind || !runtime?.unit) {
+					throw new Error(`Unit ${candidate.snapshot.id} is not a ${module.kind} unit`);
+				}
+				target = { snapshot: copySnapshot(candidate.snapshot), unit: runtime.unit };
+				entry = candidate;
+				entry.lastUsed = Date.now();
+				runtime.calls++;
+				this.#evaluateIdle(entry);
+			}
 			return {
 				result: await module.call(
 					this.#context(module),
@@ -910,6 +929,7 @@ export class UnitTable {
 				),
 			};
 		} finally {
+			this.#activeCalls--;
 			if (entry?.moduleRuntime) {
 				entry.moduleRuntime.calls--;
 				entry.lastUsed = Date.now();
@@ -1755,14 +1775,14 @@ export class UnitTable {
 		this.#emit(entry);
 	}
 
-	#busy(entry: UnitEntry): boolean {
+	#busy(entry: UnitEntry, reason?: "upgrade"): boolean {
 		const runtime = entry.moduleRuntime;
 		if (!runtime) return false;
 		if (runtime.calls > 0) return true;
 		try {
-			return runtime.unit?.busy() ?? false;
+			return runtime.unit?.busy(reason) ?? false;
 		} catch {
-			return false;
+			return reason === "upgrade";
 		}
 	}
 
@@ -2390,17 +2410,22 @@ export class UnitTable {
 				`Service ${entry.snapshot.key} outlived the daemon that started it, and its environment was not kept; start it again`,
 			);
 		}
-		await this.#stopEntry(entry, 2_000, "restarting");
-		await runtime.log?.close();
-		runtime.log =
-			entry.snapshot.policy.survive === "detached"
-				? undefined
-				: await UnitLog.open(unitLogDir(entry.snapshot.id), false);
-		runtime.stopRequested = false;
-		entry.completion = this.#completionFor(entry.snapshot.owner);
-		// A restarted unit is live again under its identity.
-		this.#byIdentity.set(identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key), entry);
-		await this.#launch(entry);
+		this.#activeCalls++;
+		try {
+			await this.#stopEntry(entry, 2_000, "restarting");
+			await runtime.log?.close();
+			runtime.log =
+				entry.snapshot.policy.survive === "detached"
+					? undefined
+					: await UnitLog.open(unitLogDir(entry.snapshot.id), false);
+			runtime.stopRequested = false;
+			entry.completion = this.#completionFor(entry.snapshot.owner);
+			// A restarted unit is live again under its identity.
+			this.#byIdentity.set(identity(entry.snapshot.kind, entry.snapshot.scope, entry.snapshot.key), entry);
+			await this.#launch(entry);
+		} finally {
+			this.#activeCalls--;
+		}
 	}
 
 	#setCompletionCapability(owner: string, capable: boolean): void {

@@ -344,6 +344,7 @@ class Daemon {
 
 	async #attach(state: DaemonConnection, request: Extract<DaemonRequest, { op: "attach" }>): Promise<void> {
 		const unit = await this.#units.attachable(request.unit);
+		if (this.#closing) throw new Error("Daemon is restarting");
 		const tunnel = new ConnectionTunnel(state.client, state.connection);
 		const result: DaemonResults["attach"] = { unit };
 		state.connection.send(JSON.stringify({ id: request.id, ok: true, result }));
@@ -423,7 +424,7 @@ class Daemon {
 		const hello = state.hello;
 		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
 		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
-		if (this.#units.blocksUpgrade()) return { reexec: false, reason: "busy" };
+		if (this.#units.blocksUpgrade(hello.client)) return { reexec: false, reason: "busy" };
 		if (this.#touch && !this.#touch.stopIfIdle()) {
 			// Open routes belong to running tool steps; the client asks again once they may have closed.
 			logger.warn("Daemon upgrade deferred: touch routes are open", {

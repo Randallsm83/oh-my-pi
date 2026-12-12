@@ -32,6 +32,7 @@ import {
 	type LspAcquireResult,
 	type LspIdentitySplit,
 	type LspUnitParams,
+	MUX_DIAGNOSTIC_WAIT_METHOD,
 	MUX_RESTART_METHOD,
 	MUX_SERVER_EXIT_STDERR_BYTES,
 	type MuxServerExit,
@@ -665,6 +666,22 @@ function queueWriteMessage(
 	// observes the same signal once this write reaches the sink; until then the
 	// abort race only releases the caller and deliberately leaves the client alive.
 	return untilAborted(signal, result);
+}
+
+/** A push or build-status wait has no pending request the daemon could use to defer an upgrade. */
+export function holdDiagnosticWait(client: LspClient): Disposable | undefined {
+	if (!client.proc.sharedMux) return;
+	const notify = (active: boolean) => {
+		// Keep both edges ordered with document changes, even if the caller cancels before the queue drains.
+		void queueWriteMessage(
+			client,
+			{ jsonrpc: "2.0", method: MUX_DIAGNOSTIC_WAIT_METHOD, params: { active } },
+			AbortSignal.timeout(DELIVER_QUEUED_TIMEOUT_MS),
+			true,
+		).catch(error => logger.debug("LSP mux diagnostic wait notification failed", { error: String(error) }));
+	};
+	notify(true);
+	return { [Symbol.dispose]: () => notify(false) };
 }
 
 // =============================================================================

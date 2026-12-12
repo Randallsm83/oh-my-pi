@@ -187,6 +187,11 @@ export class MessageFramer {
 		throw this.#failure;
 	}
 
+	/** Whether unconsumed bytes remain, without joining the pending chunks. */
+	get hasPending(): boolean {
+		return this.#pendingLen > 0;
+	}
+
 	/** Includes the current header so another reader can resume mid-body. */
 	remainder(): Buffer {
 		return this.#pendingChunks.length === 0

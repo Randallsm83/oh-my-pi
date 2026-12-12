@@ -37,3 +37,13 @@ export function remapMovePath(value: string, paths: readonly ProjectPathMove[]):
 	}
 	return best ? path.join(best.to, suffix) : value;
 }
+
+/** Keep both the daemon and the writer's reconnect snapshot on the committed paths. */
+export function remapSessionOwner(session: SessionOwnerInfo, paths: readonly ProjectPathMove[]): SessionOwnerInfo {
+	return {
+		id: session.id,
+		file: remapMovePath(session.file, paths),
+		cwd: session.cwd && remapMovePath(session.cwd, paths),
+		directories: session.directories?.map(dir => remapMovePath(dir, paths)),
+	};
+}

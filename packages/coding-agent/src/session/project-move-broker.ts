@@ -2,6 +2,7 @@ import { errorMessage } from "@oh-my-pi/pi-utils";
 import { CliUsageError } from "@oh-my-pi/pi-utils/cli";
 import { probeDaemon } from "../daemon/client";
 import type { DaemonClient } from "../daemon/protocol";
+import { hasLeaseReservations } from "./lease-recovery";
 import {
 	type ProjectPathMove,
 	SESSION_LEASES_CAPABILITY,
@@ -20,7 +21,10 @@ export class ProjectMoveBroker {
 	/** No compatible lease daemon means an uncoordinated move; a capable daemon's refusal is binding. */
 	static async begin(profile: string): Promise<ProjectMoveBroker | undefined> {
 		const client = await probeDaemon({ strict: true, capability: SESSION_LEASES_CAPABILITY });
-		if (!client) return undefined;
+		if (!client) {
+			if (hasLeaseReservations()) throw new CliUsageError("Cannot move a project while session writers recover");
+			return undefined;
+		}
 		try {
 			const { token, owners } = await client.call<{ token: string; owners: SessionOwnerInfo[] }>(
 				SESSION_LEASES_KIND,

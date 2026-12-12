@@ -70,7 +70,7 @@ async function openUnit(
 type WireResponse = { id?: string; ok?: boolean; result?: unknown; error?: string };
 
 /** A control connection that presents `build` (and `pid`, standing for another process) in its hello. */
-async function wireClient(build: string, pid = process.pid) {
+async function wireClient(build: string, pid = process.pid, sessionLeaseRecovery?: true) {
 	const token = (await fs.readFile(daemonTokenPath(), "utf8")).trim();
 	const conn = await IpcConnection.connect(daemonEndpoint(), { framing: "lines", timeoutMs: 2_000 });
 	const responses = new Map<string, WireResponse>();
@@ -96,7 +96,7 @@ async function wireClient(build: string, pid = process.pid) {
 	const hello: DaemonHello = {
 		v: DAEMON_PROTOCOL_VERSION,
 		token,
-		client: { pid, build, exe: resolveCliEntryCmd() },
+		client: { pid, build, exe: resolveCliEntryCmd(), sessionLeaseRecovery },
 	};
 	conn.send(JSON.stringify(hello));
 	await welcome.promise;
@@ -138,7 +138,7 @@ async function stalledClient(): Promise<net.Socket> {
 async function upgradeToNewer(): Promise<DaemonClient> {
 	// The shared client must not race the re-exec gap by spawning a second daemon.
 	await closeDaemonClient();
-	const newer = await wireClient("999.0.0+1");
+	const newer = await wireClient("999.0.0+1", process.pid, true);
 	try {
 		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
 		await newer.closed;
@@ -204,6 +204,39 @@ it("keeps a move's fence through publication instead of upgrading under its coor
 	}
 });
 
+it("hands off an idle writer only when both writer and successor support recovery", async () => {
+	const client = await daemonClient();
+	const profile = harness.dir;
+	const lease = tryAcquireSessionLease("open", profile);
+	if (!lease) throw new Error("Could not acquire the initial session");
+	const legacy = { profile, key: "session:legacy" };
+	const incompatible = await wireClient("999.0.0+1");
+	const newer = await wireClient("999.0.0+1", process.pid, true);
+	try {
+		expect(await client.call(SESSION_LEASES_KIND, "claim", legacy)).toBe(true);
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+		await client.call(SESSION_LEASES_KIND, "release", legacy);
+		await closeDaemonClient();
+		expect(await incompatible.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+		await newer.closed;
+		const after = await waitFor(() => probeDaemon(), "the session worker to reconnect", 15_000);
+		harness.track(after.welcome.daemon.pid);
+		try {
+			const params = { profile, key: "session:open" };
+			expect(await after.call(SESSION_LEASES_KIND, "claim", params)).toBe(false);
+			lease.release();
+			expect(await after.call(SESSION_LEASES_KIND, "claim", params)).toBe(true);
+		} finally {
+			after.close();
+		}
+	} finally {
+		incompatible.close();
+		newer.close();
+		lease.release();
+	}
+}, 30_000);
+
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 	it("upgrades with a session open, and keeps its claim for this process alone", async () => {
 		process.env[DAEMON_RESUME_LEASE_GRACE_ENV] = "4000";
@@ -226,8 +259,7 @@ describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 						params: { profile: getSessionsDir(), key: `session:${id}` },
 					};
 					expect(await foreign.request(claim)).toEqual({ result: false });
-					// Real time: the grace runs in the daemon's process. Past it, only this process's
-					// own claim through a new connection keeps the key.
+					// A live writer must still exclude the other process after the unit reconnect grace.
 					await Bun.sleep(4_500);
 					expect(await foreign.request(claim)).toEqual({ result: false });
 					lease!.release();

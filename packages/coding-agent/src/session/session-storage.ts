@@ -163,7 +163,12 @@ export class SessionLockError extends Error {
  */
 export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
+	/** The session can lose ownership while an asynchronous rewrite is staging. */
+	assertSessionHeld?: () => void;
 }
+
+/** File claims retain the original lease check even when no append descriptor is open. */
+export type SessionClaimRelease = (() => void) & { assertHeld?(): void };
 
 export interface SessionStorage {
 	/**
@@ -265,7 +270,7 @@ export interface SessionStorage {
 		sessionId: string,
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
-	): (() => void) | null;
+	): SessionClaimRelease | null;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
@@ -540,7 +545,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		try {
 			if (this.#lease) {
 				// The managed writer holds the publish lease with its descriptor: no
-				// per-line IPC, open or release. A lost daemon connection fails closed.
+				// per-line IPC, open or release. During recovery, wait for ownership before writing.
 				this.#lease.assertHeld();
 				this.#writeNow(line, this.#reopenIfReplaced());
 			} else {
@@ -934,6 +939,7 @@ export class FileSessionStorage implements SessionStorage {
 			// its EPERM fallback): a cooperating appender or rewrite cannot
 			// interleave, and appenders re-open a replaced path before writing.
 			this.#withPublishLock(target, () => {
+				options?.assertSessionHeld?.();
 				this.#assertExpectedSize(target, options?.expectedSize);
 				try {
 					this.renameSync(tempPath, target);
@@ -1103,7 +1109,7 @@ export class FileSessionStorage implements SessionStorage {
 		sessionId: string,
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
-	): (() => void) | null {
+	): SessionClaimRelease | null {
 		const onDisk = readSessionHeaderIdSync(sessionPath);
 		if (onDisk !== undefined && onDisk !== sessionId) return null;
 		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
@@ -1116,7 +1122,7 @@ export class FileSessionStorage implements SessionStorage {
 				directories: options?.draftDirectories,
 			},
 		});
-		return lease?.release ?? null;
+		return lease ? Object.assign(lease.release, { assertHeld: lease.assertHeld }) : null;
 	}
 
 	updateSessionOwner(

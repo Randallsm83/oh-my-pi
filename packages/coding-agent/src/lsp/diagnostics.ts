@@ -6,6 +6,7 @@ import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
 	getOrCreateClient,
+	holdDiagnosticWait,
 	LspRequestTimeoutError,
 	LSP_CONTENT_MODIFIED,
 	LspResponseError,
@@ -330,6 +331,7 @@ export async function waitForDiagnostics(
 	uri: string,
 	options: WaitForDiagnosticsOptions = {},
 ): Promise<Diagnostic[] | undefined> {
+	using _wait = holdDiagnosticWait(client);
 	const {
 		timeoutMs = 3000,
 		signal,
@@ -512,6 +514,7 @@ export async function waitForRebuiltDiagnostics(
 	uri: string,
 	options: WaitForRebuiltDiagnosticsOptions,
 ): Promise<Diagnostic[] | undefined> {
+	using _wait = holdDiagnosticWait(client);
 	const { version, sinceSeq, timeoutMs, signal } = options;
 	const deadline = Date.now() + timeoutMs;
 	for (;;) {

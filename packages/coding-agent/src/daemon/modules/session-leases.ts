@@ -1,36 +1,22 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { errorMessage, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { LeaseReservations } from "../../session/lease-recovery";
 import {
 	type MoveControl,
 	type ProjectPathMove,
-	remapMovePath,
+	remapSessionOwner,
 	SESSION_LEASES_CAPABILITY,
 	SESSION_LEASES_KIND,
 	type SessionOwnerInfo,
 } from "../../session/move-control";
-import { isSameProcess, processStartTime } from "../children";
 import type { DaemonModule, ModuleClient, ModuleContext, ModuleOpen, ModuleTunnel, ModuleUnit } from "../module";
-import {
-	DAEMON_RESUME_LEASE_GRACE_ENV,
-	DAEMON_RESUME_LEASE_GRACE_MS,
-	graceMsFromEnv,
-	type UnitPolicy,
-} from "../protocol";
+import type { DaemonHello, UnitPolicy } from "../protocol";
 
 const POLICY: UnitPolicy = { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "none" };
 const ACK_TIMEOUT_MS = 30_000;
-/** Claims handed from one daemon image to the next, in the module's state dir. */
-const CLAIMS_FILE = "claims.json";
 
 interface Lease {
-	/** Connection holding the claim; undefined while the claim waits for its process (an orphan). */
-	owner: string | undefined;
-	/** The claiming process: only it takes an orphan back, and only while it is the same process. */
-	pid: number;
-	startedAt: number | undefined;
-	/** When an orphan is released for good (ms since epoch). */
-	until?: number;
+	owner: string;
 	profile: string;
 	refs: number;
 	session?: SessionOwnerInfo;
@@ -57,6 +43,7 @@ interface Move {
 interface Listener {
 	client: ModuleClient;
 	invitation?: string;
+	recovery?: string;
 	tunnel?: ModuleTunnel;
 	pending: Map<string, (error?: string) => void>;
 }
@@ -107,12 +94,7 @@ async function allReplies(work: Iterable<Promise<void>>): Promise<void> {
 	}
 }
 
-/**
- * Claims and fences belong to RPC connections, not to the room lease, tunnel, or advertised session
- * id. A claim outlives its connection as an orphan when the connection closes while its process
- * lives, or when the daemon is replaced: until the grace ends, only that process can claim the key
- * again (on any connection), so a writer that reconnects keeps its journal.
- */
+/** Claims and fences belong to RPC connections. Only a writer's recovery lock reserves its keys across disconnects. */
 export class SessionLeasesModule implements DaemonModule {
 	readonly kind = SESSION_LEASES_KIND;
 	readonly version = SESSION_LEASES_CAPABILITY.version;
@@ -125,84 +107,33 @@ export class SessionLeasesModule implements DaemonModule {
 	readonly #listeners = new Map<string, Listener>();
 	readonly #invitations = new Map<string, Listener>();
 	readonly #ackTimeoutMs: number;
-	readonly #graceMs: number;
-	#stateFile: string | undefined;
+	#recovery?: LeaseReservations;
+	#unavailable = false;
 
-	constructor({
-		ackTimeoutMs = ACK_TIMEOUT_MS,
-		graceMs = graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
-	}: { ackTimeoutMs?: number; graceMs?: number } = {}) {
+	constructor({ ackTimeoutMs = ACK_TIMEOUT_MS }: { ackTimeoutMs?: number } = {}) {
 		this.#ackTimeoutMs = ackTimeoutMs;
-		this.#graceMs = graceMs;
 	}
 
-	/** Claims cross a re-exec as orphans; a project move's frozen writers and fence do not. */
-	upgradeBlocker(): string | undefined {
-		return this.#moves.size !== 0 ? "a project move is in progress" : undefined;
+	init(context: ModuleContext): void {
+		// Module init errors are logged by the core, not fatal to the daemon. Never serve an empty claim table.
+		this.#unavailable = true;
+		this.#recovery = new LeaseReservations(context.stateDir);
+		this.#unavailable = false;
 	}
 
-	/** Take over the previous image's claims (see {@link dispose}) as orphans. */
-	async init(context: ModuleContext): Promise<void> {
-		const file = path.join(context.stateDir, CLAIMS_FILE);
-		this.#stateFile = file;
-		let saved: unknown;
-		try {
-			saved = await Bun.file(file).json();
-		} catch (error) {
-			if (!isEnoent(error)) {
-				logger.warn("Dropped the previous daemon's unreadable session claims", { error: errorMessage(error) });
-			}
-			return;
-		} finally {
-			await fs.rm(file, { force: true });
+	/** A project move cannot be reconstructed from the writers alone. */
+	upgradeBlocker(successor?: DaemonHello["client"]): string | undefined {
+		if (this.#unavailable) return "session lease recovery state is unavailable";
+		if (this.#moves.size) return "a project move is in progress";
+		if (this.#recovery?.waiting) return "session writers are recovering";
+		if (this.#claims.size && successor?.sessionLeaseRecovery !== true)
+			return "the successor cannot recover session leases";
+		for (const lease of this.#claims.values()) {
+			const listener = this.#listeners.get(lease.owner);
+			if (!listener?.recovery) return "a session writer does not support recovery";
+			if (!listener.tunnel) return "a session writer is reconnecting";
+			if (lease.refs !== 1) return "a session lease has multiple references";
 		}
-		const now = Date.now();
-		const claims = isRecord(saved) && Array.isArray(saved.claims) ? saved.claims : [];
-		for (const claim of claims) {
-			if (
-				!isRecord(claim) ||
-				!nonempty(claim.key) ||
-				!nonempty(claim.profile) ||
-				typeof claim.pid !== "number" ||
-				typeof claim.until !== "number" ||
-				claim.until <= now ||
-				(claim.startedAt !== undefined && typeof claim.startedAt !== "number") ||
-				(claim.session !== undefined && !sessionInfo(claim.session, claim.key))
-			) {
-				continue;
-			}
-			this.#claims.set(claim.key, {
-				owner: undefined,
-				pid: claim.pid,
-				startedAt: claim.startedAt,
-				until: claim.until,
-				profile: claim.profile,
-				refs: 0,
-				session: claim.session,
-			});
-		}
-	}
-
-	/** Hand every live claim to the next daemon image as an orphan its process can take back. */
-	async dispose(): Promise<void> {
-		if (!this.#stateFile) return;
-		const until = Date.now() + this.#graceMs;
-		const claims = [];
-		for (const key of this.#claims.keys()) {
-			const lease = this.#lease(key);
-			if (!lease) continue;
-			const { pid, startedAt, profile, session } = lease;
-			claims.push({ key, pid, startedAt, profile, session, until: lease.until ?? until });
-		}
-		if (claims.length) await Bun.write(this.#stateFile, JSON.stringify({ claims }));
-	}
-
-	/** The claim on `key`, dropping an orphan whose grace ended or whose process is gone. */
-	#lease(key: string): Lease | undefined {
-		const lease = this.#claims.get(key);
-		if (!lease || lease.owner !== undefined) return lease;
-		if (Date.now() < (lease.until ?? 0) && isSameProcess(lease.pid, lease.startedAt)) return lease;
-		this.#claims.delete(key);
 		return undefined;
 	}
 
@@ -260,18 +191,41 @@ export class SessionLeasesModule implements DaemonModule {
 	}
 
 	async call(_ctx: ModuleContext, method: string, raw: unknown, client: ModuleClient): Promise<unknown> {
+		if (this.#unavailable) throw new Error("Session lease recovery state is unavailable");
 		if (!isRecord(raw)) throw new Error(`Invalid ${this.kind}.${method} parameters`);
 		const owner = client.connectionId;
 		if (method === "listen") {
 			let listener = this.#listeners.get(owner);
 			if (!listener) {
-				listener = { client, pending: new Map() };
+				let recovery: string | undefined;
+				if (raw.recovery !== undefined) {
+					if (!nonempty(raw.recovery) || !Array.isArray(raw.claims) || !this.#recovery) {
+						throw new Error("Invalid session lease recovery request");
+					}
+					const claims = new Map<string, Lease>();
+					for (const item of raw.claims) {
+						if (
+							!isRecord(item) ||
+							!nonempty(item.key) ||
+							!nonempty(item.profile) ||
+							(item.session !== undefined && !sessionInfo(item.session, item.key)) ||
+							this.#claims.has(item.key) ||
+							claims.has(item.key) ||
+							this.#moves.size
+						)
+							throw new Error("Cannot recover session leases during a move or ownership conflict");
+						claims.set(item.key, { owner, profile: item.profile, refs: 1, session: item.session });
+					}
+					recovery = this.#recovery.resume(raw.recovery, claims);
+					for (const [key, lease] of claims) this.#claims.set(key, lease);
+				}
+				listener = { client, recovery, pending: new Map() };
 				this.#listeners.set(owner, listener);
 			}
 			if (listener.invitation) this.#invitations.delete(listener.invitation);
 			listener.invitation = crypto.randomUUID();
 			this.#invitations.set(listener.invitation, listener);
-			return listener.invitation;
+			return listener.recovery ? { channel: listener.invitation } : listener.invitation;
 		}
 		if (method === "ack") {
 			if (!nonempty(raw.id) || (raw.error !== undefined && typeof raw.error !== "string")) {
@@ -296,11 +250,18 @@ export class SessionLeasesModule implements DaemonModule {
 				if (!Array.isArray(raw.ids) || !raw.ids.every(id => typeof id === "string")) {
 					throw new Error("Invalid session ids");
 				}
-				return raw.ids.map(
-					id => this.#lease(`session:${id}`) !== undefined || this.#reservations.has(`session:${id}`),
-				);
+				return raw.ids.map(id => {
+					const key = `session:${id}`;
+					return this.#claims.has(key) || this.#reservations.has(key) || !!this.#recovery?.has(key);
+				});
 			}
 			if (method === "beginMove") {
+				if (this.#recovery?.waiting) throw new Error("Cannot move a project while writers recover");
+				for (const lease of this.#claims.values()) {
+					const listener = this.#listeners.get(lease.owner);
+					if (listener?.recovery && !listener.tunnel)
+						throw new Error("Cannot move a project while writers recover");
+				}
 				if (fence) throw this.#fenceError(fence);
 				const move: Move = {
 					token: crypto.randomUUID(),
@@ -315,10 +276,7 @@ export class SessionLeasesModule implements DaemonModule {
 				this.#moves.set(move.token, move);
 				this.#fences.set(profile, move);
 				const owners: SessionOwnerInfo[] = [];
-				for (const key of this.#claims.keys()) {
-					const session = this.#lease(key)?.session;
-					if (session) owners.push(session);
-				}
+				for (const { session } of this.#claims.values()) if (session) owners.push(session);
 				return { token: move.token, owners };
 			}
 			if (typeof key !== "string") throw new Error("Invalid session lease key");
@@ -326,10 +284,14 @@ export class SessionLeasesModule implements DaemonModule {
 			if (!sessionKey && !(key.startsWith("publish:") && path.isAbsolute(key.slice(8)))) {
 				throw new Error("Invalid session lease key");
 			}
-			const lease = this.#lease(key);
+			const lease = this.#claims.get(key);
 			const reentrant = lease?.owner === owner && lease.profile === profile;
+			const recovery = this.#listeners.get(owner)?.recovery;
 			if (method === "release") {
-				if (reentrant && --lease.refs === 0) this.#claims.delete(key);
+				if (reentrant && lease.refs === 1) {
+					if (recovery) this.#recovery!.release(key, profile, recovery);
+					this.#claims.delete(key);
+				} else if (reentrant) lease.refs--;
 				return;
 			}
 			if (raw.session !== undefined && !sessionInfo(raw.session, key)) {
@@ -341,9 +303,7 @@ export class SessionLeasesModule implements DaemonModule {
 				lease.session = raw.session;
 				return;
 			}
-			// The claiming process takes its orphan back as a writer reentering on a new connection.
-			const resumed = lease?.owner === undefined && lease?.pid === client.pid && lease.profile === profile;
-			if (sessionKey && !reentrant && !resumed) {
+			if (sessionKey && !reentrant) {
 				if (fence && fence.coordinator !== owner) throw this.#fenceError(fence);
 				const reserved = this.#reservations.get(key);
 				if (reserved && (reserved.coordinator !== owner || reserved.profile !== profile)) {
@@ -351,27 +311,16 @@ export class SessionLeasesModule implements DaemonModule {
 				}
 			}
 			if (lease) {
-				if (!reentrant && !resumed) return false;
+				if (!reentrant) return false;
 				if (raw.session && this.#fences.size && !sameOwnerInfo(lease.session, raw.session)) {
 					throw new Error("Cannot update session owner information during a project move");
 				}
-				if (resumed) {
-					lease.owner = owner;
-					lease.until = undefined;
-					lease.refs = 1;
-				} else {
-					lease.refs++;
-				}
+				lease.refs++;
 				if (raw.session) lease.session = raw.session;
 			} else {
-				this.#claims.set(key, {
-					owner,
-					pid: client.pid,
-					startedAt: processStartTime(client.pid),
-					profile,
-					refs: 1,
-					session: raw.session,
-				});
+				if (this.#recovery?.has(key)) return false;
+				if (recovery) this.#recovery!.grant(key, profile, recovery);
+				this.#claims.set(key, { owner, profile, refs: 1, session: raw.session });
 			}
 			return true;
 		}
@@ -470,7 +419,10 @@ export class SessionLeasesModule implements DaemonModule {
 			const sends = new Map<string, Set<string>>();
 			for (const id of ids) {
 				const key = `session:${id}`;
-				const lease = this.#lease(key);
+				const lease = this.#claims.get(key);
+				if (!lease && this.#recovery?.has(key)) {
+					throw new Error(`Cannot freeze session ${id}: writer is recovering`);
+				}
 				if (lease && lease.profile !== move.profile) {
 					throw new Error(`Cannot freeze session ${id}: it is owned by profile ${lease.profile}`);
 				}
@@ -482,8 +434,7 @@ export class SessionLeasesModule implements DaemonModule {
 				}
 				// Unclaimed ids are fenced even against other profiles; the coordinator can hold its own temporary keys.
 				if (!lease || (lease.owner === move.coordinator && !lease.session)) continue;
-				// An orphan's writer is reconnecting: it cannot ACK a freeze.
-				if (!lease.session || lease.owner === undefined || !this.#listeners.get(lease.owner)?.tunnel) {
+				if (!lease.session || !this.#listeners.get(lease.owner)?.tunnel) {
 					throw new Error(`Cannot freeze session ${id}: writer has no move listener`);
 				}
 				if (move.participants.get(lease.owner)?.ids.has(id)) continue;
@@ -528,13 +479,7 @@ export class SessionLeasesModule implements DaemonModule {
 				for (const id of p.ids) {
 					const lease = this.#claims.get(`session:${id}`);
 					if (lease?.owner !== owner || !lease.session) continue;
-					const s = lease.session;
-					lease.session = {
-						id: s.id,
-						file: remapMovePath(s.file, paths),
-						cwd: s.cwd && remapMovePath(s.cwd, paths),
-						directories: s.directories?.map(d => remapMovePath(d, paths)),
-					};
+					lease.session = remapSessionOwner(lease.session, paths);
 				}
 			}),
 		);
@@ -607,17 +552,10 @@ export class SessionLeasesModule implements DaemonModule {
 			listener.tunnel = undefined;
 			tunnel?.close();
 		}
-		// A live process gets its claims back on a new connection (`resumed`); an exited one never comes back.
-		const until = Date.now() + this.#graceMs;
 		for (const [key, lease] of this.#claims) {
-			if (lease.owner !== owner) {
-				this.#lease(key);
-			} else if (isSameProcess(lease.pid, lease.startedAt)) {
-				lease.owner = undefined;
-				lease.until = until;
-			} else {
-				this.#claims.delete(key);
-			}
+			if (lease.owner !== owner) continue;
+			if (listener?.recovery) this.#recovery!.disconnected(key, lease.profile, listener.recovery);
+			this.#claims.delete(key);
 		}
 		for (const move of this.#moves.values()) {
 			const participant = move.participants.get(owner);

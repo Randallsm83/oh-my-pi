@@ -306,6 +306,27 @@ describe("ovnfs checkout recovery", () => {
 		});
 	}
 
+	it("opens a repository through a directory alias without losing its starting capture", async () => {
+		const target = await fs.realpath(await makeRepo("volume"));
+		const alias = path.join(root, "mounted");
+		await fs.symlink(target, alias, process.platform === "win32" ? "junction" : "dir");
+		await fs.mkdir(path.join(target, "repo"));
+		const repo = path.join(alias, "repo");
+		const source = process.platform === "win32" ? path.join(target, "repo") : repo;
+		captureDaemon(source, ["new.session", "new.base", "diff.binary"], op =>
+			op.op === "diff" ? { binary: true, patch: binaryPatch } : {},
+		);
+
+		const workspace = await ovnfsWorkspace(COMMAND, "parent-1")(repo, "Mounted");
+		expect(client.callSocket).toHaveBeenCalledWith(
+			expect.any(String),
+			"new",
+			expect.objectContaining({ dir: source, session: "parent-1" }),
+		);
+		expect(await workspace.start?.rootPatch()).toBe(binaryPatch);
+		await workspace.cleanup();
+	});
+
 	it("starts from the checkout's capture only when the daemon can diff and reopen it", async () => {
 		const repo = await makeRepo("features");
 		captureDaemon(repo, ["diff.binary"], () => ({}));

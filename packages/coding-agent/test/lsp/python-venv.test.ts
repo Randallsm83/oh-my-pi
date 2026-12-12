@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getOrCreateClient, sendRequest, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { configCache, getConfig, getServersForFile } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const FIXTURE = path.join(import.meta.dir, "..", "fixtures", "fake-lsp-server.ts");
@@ -50,4 +50,22 @@ test("starts servers with the project's .venv activated", async () => {
 	expect(String(PATH).split(path.delimiter)[0]).toBe(
 		path.join(venv, process.platform === "win32" ? "Scripts" : "bin"),
 	);
+});
+
+test("a nested checkout uses its own venv only when local binaries are allowed", async () => {
+	const repo = path.join(cwd, "nested");
+	await fs.mkdir(path.join(repo, ".git"), { recursive: true });
+	await Bun.write(path.join(repo, "pyproject.toml"), "");
+	await Bun.write(path.join(repo, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+	for (const localBinaries of [true, false]) {
+		const config = getConfig(cwd, { projectConfig: true, localBinaries });
+		const servers = getServersForFile(config, path.join(repo, "app.py"));
+		const server = servers.find(([name]) => name === SERVER)![1];
+		const client = await getOrCreateClient(server, cwd);
+		const state = await sendRequest(client, "test/state", {});
+		expect(state).toMatchObject({
+			cwd: repo,
+			env: { VIRTUAL_ENV: localBinaries ? path.join(repo, ".venv") : (Bun.env.VIRTUAL_ENV ?? null) },
+		});
+	}
 });

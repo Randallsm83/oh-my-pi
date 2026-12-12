@@ -1,9 +1,11 @@
 // A server whose root marker sits below the session cwd (a monorepo package)
 // serves files under that marker instead of reporting "no language server".
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as syncFs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { describeMissingServers, getServersForFile, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { resolveEquivalentPath, TempDir } from "@oh-my-pi/pi-utils";
 
 const SERVER = {
 	command: process.execPath,
@@ -36,6 +38,89 @@ describe("nested project roots", () => {
 		const servers = getServersForFile(config, path.join(root, "apps", "web", "src", "main.xyz"));
 		expect(servers.map(([name]) => name)).toEqual(["xyz-ls"]);
 		expect(config.servers["xyz-ls"]?.resolvedCommand).toBe(process.execPath);
+	});
+
+	test("a mounted workspace and its real path select the same nested repository and binary", async () => {
+		tempDir = TempDir.createSync("omp-lsp-mounted-");
+		const root = await fs.realpath(tempDir.path());
+		const workspace = path.join(root, "workspace");
+		const alias = path.join(root, "mount");
+		const repo = path.join(workspace, "repo");
+		const command = "omp-fixture-local-xyz";
+		const server = { ...SERVER, command, rootMarkers: ["package.json"] };
+		await Bun.write(path.join(workspace, "lsp.json"), JSON.stringify({ servers: { xyz: server } }));
+		await fs.symlink(workspace, alias, "junction");
+		await fs.mkdir(path.join(repo, ".git"), { recursive: true });
+		await Bun.write(path.join(repo, "package.json"), "{}");
+		const binary = path.join(repo, "node_modules", ".bin", command);
+		await Bun.write(binary, "");
+		const config = loadConfig(alias);
+		const restricted = loadConfig(alias, { projectConfig: true, localBinaries: false });
+		for (const parent of [workspace, alias]) {
+			const file = path.join(parent, "repo", "src", "new.xyz");
+			expect(getServersForFile(config, file)[0]?.[1]).toMatchObject({
+				workspaceRoot: { path: repo },
+				resolvedCommand: binary,
+			});
+			expect(getServersForFile(restricted, file)).toEqual([]);
+		}
+	});
+
+	test.skipIf(process.platform !== "win32")(
+		"a volume mount alias and its drive share a checkout without changing session identity",
+		async () => {
+			tempDir = TempDir.createSync("omp-lsp-volume-");
+			const root = await fs.realpath(tempDir.path());
+			const mount = path.join(root, "mount");
+			const drive = path.join(root, "drive");
+			const repo = path.join(drive, "repo");
+			await Bun.write(path.join(mount, "lsp.json"), JSON.stringify({ servers: { xyz: SERVER } }));
+			await fs.mkdir(path.join(repo, ".git"), { recursive: true });
+			await Bun.write(path.join(repo, "xyz.project"), "");
+
+			// Unlike junctions, Bun's non-native realpathSync leaves a volume mount spelled as the alias.
+			const resolver: { native(input: syncFs.PathLike): string } = syncFs.realpathSync;
+			const native = resolver.native;
+			const volume = spyOn(resolver, "native").mockImplementation(input => {
+				if (typeof input === "string" && (input === mount || input.startsWith(mount + path.sep))) {
+					return native(drive + input.slice(mount.length));
+				}
+				return native(input);
+			});
+			try {
+				const config = loadConfig(mount);
+				for (const parent of [mount, drive]) {
+					const file = path.join(parent, "repo", "missing", "new.xyz");
+					expect(getServersForFile(config, file)[0]?.[1].workspaceRoot).toEqual({
+						path: repo,
+						localBinaries: true,
+					});
+				}
+				expect(resolveEquivalentPath(mount)).toBe(mount);
+			} finally {
+				volume.mockRestore();
+			}
+		},
+	);
+
+	test("a package in the mounted session uses its local server through both spellings without a nested checkout", async () => {
+		tempDir = TempDir.createSync("omp-lsp-mounted-package-");
+		const root = await fs.realpath(tempDir.path());
+		const workspace = path.join(root, "workspace");
+		const alias = path.join(root, "mount");
+		const command = "omp-fixture-package-xyz";
+		const server = { ...SERVER, command, rootMarkers: ["package.json"] };
+		await Bun.write(path.join(workspace, "lsp.json"), JSON.stringify({ servers: { xyz: server } }));
+		await fs.symlink(workspace, alias, "junction");
+		await Bun.write(path.join(workspace, "scripts", "package.json"), "{}");
+		const binary = path.join(workspace, "scripts", "node_modules", ".bin", command);
+		await Bun.write(binary, "");
+		const config = loadConfig(alias);
+		for (const parent of [workspace, alias]) {
+			const server = getServersForFile(config, path.join(parent, "scripts", "new.xyz"))[0]?.[1];
+			expect(server?.resolvedCommand).toBe(binary);
+			expect(server?.workspaceRoot).toBeUndefined();
+		}
 	});
 
 	test("names the missing marker when no ancestor has one", async () => {

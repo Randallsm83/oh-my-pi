@@ -5,12 +5,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import {
-	getOrCreateClient,
+	getActiveOrPendingClient,
 	notifyWorkspaceWatchedFiles,
 	sendRequest,
 	shutdownAll,
 } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { configCache, getConfig, getServersForFile } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
 	type CodeAction,
 	FileChangeType,
@@ -68,7 +68,7 @@ function location(file: string, line: number, character: number): Location {
 	};
 }
 
-async function configureServer(initOptions: FakeLspOptions): Promise<void> {
+async function configureServer(initOptions: FakeLspOptions, rootMarkers = ["lsp.json"]): Promise<void> {
 	await Bun.write(
 		path.join(cwd, "lsp.json"),
 		JSON.stringify({
@@ -77,7 +77,7 @@ async function configureServer(initOptions: FakeLspOptions): Promise<void> {
 					command: process.execPath,
 					args: ["run", FIXTURE],
 					fileTypes: [EXT],
-					rootMarkers: ["lsp.json"],
+					rootMarkers,
 					isLinter: true,
 					initOptions,
 				},
@@ -97,9 +97,16 @@ async function execute(params: LspParams, initOptions: FakeLspOptions): Promise<
 	return executeConfigured(params);
 }
 
-async function serverState() {
-	const client = await getOrCreateClient(getConfig(cwd).servers[SERVER_NAME]!, cwd);
-	return (await sendRequest(client, "test/state", {})) as {
+async function serverState(root = cwd, file = queriedFile) {
+	const server = getServersForFile(getConfig(cwd), file).find(([name]) => name === SERVER_NAME);
+	if (!server) throw new Error(`No configured server for ${file}`);
+	const client = await getActiveOrPendingClient(server[1], cwd);
+	if (!client) throw new Error(`No running server rooted at ${root}`);
+	const state = (await sendRequest(client, "test/state", {})) as {
+		cwd: string;
+		rootUri: string;
+		initialWorkspaceFolders: string[];
+		requests: string[];
 		didOpen: Record<string, number>;
 		didClose: string[];
 		notifications: string[];
@@ -108,6 +115,10 @@ async function serverState() {
 		willRenameFiles: unknown[];
 		didRenameFiles: unknown[];
 	};
+	expect(state.cwd).toBe(root);
+	expect(state.rootUri).toBe(fileToUri(root));
+	expect(state.initialWorkspaceFolders).toEqual([fileToUri(root)]);
+	return state;
 }
 
 /** Runs `references` against a server answering `result`, announcing folder changes unless `folders` is false. */
@@ -255,11 +266,52 @@ it("opens a file reached through a symlink inside a folder the server was told a
 	expect(state.workspaceFolders).toContain(fileToUri(checkout));
 });
 
-it.each([true, false])("keeps one document for an edit followed by references (folder changes: %s)", async folders => {
-	await configureServer({
-		capabilities: { referencesProvider: true, ...(folders ? FOLDER_CHANGES : {}) },
-		responses: { "textDocument/references": [location(otherFile, 0, 0)] },
-	});
+it("isolates nested repositories without moving the session server to a package or its parent repo", async () => {
+	cwd = path.join(cwd, "workspace");
+	await configureServer({ capabilities: { definitionProvider: true }, responses: { "textDocument/definition": [] } }, [
+		"checkout.project",
+	]);
+	for (const root of [path.join(cwd, "first"), path.join(cwd, "second"), cwd]) {
+		if (root !== cwd) await fs.mkdir(path.join(root, ".git"), { recursive: true });
+		const pkg = path.join(root, "packages", "app");
+		const file = path.join(pkg, "src", FILE);
+		await Bun.write(path.join(pkg, "checkout.project"), "");
+		await Bun.write(file, SOURCE);
+		await executeConfigured({ action: "definition", file });
+		const state = await serverState(root, file);
+		expect(state.didOpen).toEqual({ [fileToUri(file)]: 1 });
+		expect(state.requests).toContain("textDocument/definition");
+		if (root !== cwd) expect(await executeConfigured({ action: "status" })).toContain(root);
+	}
+});
+
+it("rediscovers another checkout after a session reload without opening it on the session server", async () => {
+	await Bun.write(path.join(checkout, "src", "checkout.project"), "");
+	await configureServer({ capabilities: { definitionProvider: true }, responses: { "textDocument/definition": [] } }, [
+		"lsp.json",
+		"checkout.project",
+	]);
+	await executeConfigured({ action: "definition" });
+	await executeConfigured({ action: "reload", file: "*" });
+	await executeConfigured({ action: "definition" });
+	const state = await serverState(checkout);
+	expect(state.didOpen).toEqual({ [fileToUri(path.join(checkout, "src", FILE))]: 1 });
+	expect(state.requests).toContain("textDocument/definition");
+});
+
+it("does not add the umbrella as a workspace folder when moving a file out of a nested checkout", async () => {
+	const repo = path.join(cwd, "nested");
+	const file = path.join(repo, FILE);
+	await fs.mkdir(path.join(repo, ".git"), { recursive: true });
+	await Bun.write(file, SOURCE);
+	await configureServer({ capabilities: FOLDER_CHANGES, responses: { "workspace/willRenameFiles": null } }, [".git"]);
+	await executeConfigured({ action: "rename_file", file, new_name: path.join(cwd, FILE), apply: false });
+	const state = await serverState(repo, file);
+	expect(state.requests).toContain("workspace/willRenameFiles");
+	expect(state.workspaceFolders).not.toContain(fileToUri(cwd));
+});
+
+async function editQueriedFile(): Promise<void> {
 	const getArtifactsDir = () => path.join(cwd, "artifacts");
 	const getSessionId = () => "session-lsp-checkout";
 	const edit = new EditTool(
@@ -281,6 +333,33 @@ it.each([true, false])("keeps one document for an edit followed by references (f
 	});
 	expect(await Bun.file(queriedFile).text()).toBe(SOURCE.replace("return 1", "return 2"));
 	expect(result.details?.diagnostics?.messages.join("\n")).toContain("fake");
+}
+
+it("uses one physical worktree server for write diagnostics via a junction and lookup by canonical path", async () => {
+	await Bun.write(path.join(checkout, "src", "checkout.project"), "");
+	await configureServer(
+		{
+			capabilities: { referencesProvider: true, ...FOLDER_CHANGES },
+			responses: { "textDocument/references": [location(otherFile, 0, 0)] },
+		},
+		["checkout.project"],
+	);
+	await editQueriedFile();
+	const file = path.join(checkout, "src", FILE);
+	expect(await executeConfigured({ action: "references", file })).toContain(`feature-only${EXT}:1:1`);
+	const state = await serverState(checkout, file);
+	expect(state.didOpen).toEqual({ [fileToUri(file)]: 1 });
+	expect(state.notifications).toContain("textDocument/didSave");
+	expect(state.requests).toContain("textDocument/references");
+	expect(state.watchedFileChanges).toContainEqual({ uri: fileToUri(file), type: FileChangeType.Changed });
+});
+
+it.each([true, false])("keeps one document for an edit followed by references (folder changes: %s)", async folders => {
+	await configureServer({
+		capabilities: { referencesProvider: true, ...(folders ? FOLDER_CHANGES : {}) },
+		responses: { "textDocument/references": [location(otherFile, 0, 0)] },
+	});
+	await editQueriedFile();
 	expect(await executeConfigured({ action: "references" })).toContain(`feature-only${EXT}:1:1`);
 
 	const uri = fileToUri(path.join(checkout, "src", FILE));

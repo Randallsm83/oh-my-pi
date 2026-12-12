@@ -29,6 +29,9 @@ interface CloseDocumentParams {
 let initializeCount = 0;
 let processId: number | null = null;
 let initializationOptions: FakeLspOptions | null = null;
+let rootUri: string | null = null;
+let initialWorkspaceFolders: string[] = [];
+const requests: string[] = [];
 const didOpen: Record<string, number> = {};
 const didChange: Record<string, number[]> = {};
 const didClose: string[] = [];
@@ -87,13 +90,19 @@ async function requestClient(method: string, params: unknown): Promise<{ result:
 async function handleRequest(message: JsonRpcMessage): Promise<void> {
 	const id = message.id;
 	if (id === undefined || message.method === undefined) return;
+	requests.push(message.method);
 
 	switch (message.method) {
 		case "initialize": {
 			initializeCount++;
-			const params = message.params as
-				| { processId?: number | null; initializationOptions?: FakeLspOptions }
-				| undefined;
+			const params = message.params as {
+				processId?: number | null;
+				initializationOptions?: FakeLspOptions;
+				rootUri?: string | null;
+				workspaceFolders?: { uri: string }[] | null;
+			};
+			rootUri = params?.rootUri ?? null;
+			initialWorkspaceFolders = params?.workspaceFolders?.map(folder => folder.uri) ?? [];
 			processId = params?.processId ?? null;
 			initializationOptions = params?.initializationOptions ?? null;
 			respond(id, {
@@ -109,6 +118,10 @@ async function handleRequest(message: JsonRpcMessage): Promise<void> {
 				initializeCount,
 				processId,
 				initializationOptions,
+				cwd: process.cwd(),
+				rootUri,
+				initialWorkspaceFolders,
+				requests,
 				env: { VIRTUAL_ENV: process.env.VIRTUAL_ENV ?? null, PATH: process.env.PATH ?? null },
 				didOpen: { ...didOpen },
 				didChange: didChangeSnapshot,

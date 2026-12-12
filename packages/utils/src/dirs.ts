@@ -177,10 +177,12 @@ export interface EquivalentPathOptions {
 	 * missing suffix, so a symlinked parent canonicalizes the same before and after the path appears.
 	 */
 	throughMissing?: boolean;
+	/** Use the drive-letter spelling of a Windows volume mount, as async realpath does. */
+	resolveWindowsMounts?: boolean;
 	/**
 	 * With `throughMissing`, a memo shared across calls, keyed by resolved input path. Every resolved
 	 * path and missing-path ancestor lands in it, so a bulk scan resolves each shared directory once.
-	 * Valid only while the paths it holds do not change: create one per scan.
+	 * Valid only for one resolution mode while the paths do not change: create one per scan.
 	 */
 	cache?: Map<string, string>;
 }
@@ -199,34 +201,36 @@ export function stripWindowsExtendedLengthPrefix(inputPath: string): string {
 
 export function resolveEquivalentPath(inputPath: string, options?: EquivalentPathOptions): string {
 	const resolvedPath = path.resolve(stripWindowsExtendedLengthPrefix(inputPath));
-	if (options?.throughMissing) return resolveThroughMissing(resolvedPath, options.cache);
+	if (options?.throughMissing) return resolveThroughMissing(resolvedPath, options);
 	try {
-		return canonicalPath(resolvedPath);
+		return canonicalPath(resolvedPath, options);
 	} catch {
 		return resolvedPath;
 	}
 }
 
-/** `realpathSync` plus Windows 8.3 expansion, which `realpathSync` leaves in place; throws on a missing path. */
-function canonicalPath(resolvedPath: string): string {
-	return expandWindowsLongPath(fs.realpathSync(resolvedPath));
+/** Bun's regular realpathSync preserves volume mount aliases used in persisted project identities. */
+function canonicalPath(resolvedPath: string, options?: EquivalentPathOptions): string {
+	const realpath =
+		process.platform === "win32" && options?.resolveWindowsMounts ? fs.realpathSync.native : fs.realpathSync;
+	return expandWindowsLongPath(realpath(resolvedPath));
 }
 
 /** Resolve a missing path through its deepest existing ancestor, keeping the missing suffix. */
-function resolveThroughMissing(resolvedPath: string, cache: Map<string, string> | undefined): string {
-	let result = cache?.get(resolvedPath);
+function resolveThroughMissing(resolvedPath: string, options: EquivalentPathOptions): string {
+	let result = options.cache?.get(resolvedPath);
 	if (result !== undefined) return result;
 	try {
-		result = canonicalPath(resolvedPath);
+		result = canonicalPath(resolvedPath, options);
 	} catch {
 		const parent = path.dirname(resolvedPath);
 		// Only an existing path can be expanded, so the missing leaf joins after its ancestor's expansion.
 		result =
 			parent === resolvedPath
 				? resolvedPath
-				: path.join(resolveThroughMissing(parent, cache), path.basename(resolvedPath));
+				: path.join(resolveThroughMissing(parent, options), path.basename(resolvedPath));
 	}
-	cache?.set(resolvedPath, result);
+	options.cache?.set(resolvedPath, result);
 	return result;
 }
 

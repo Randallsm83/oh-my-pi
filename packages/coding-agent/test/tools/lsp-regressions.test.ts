@@ -3190,6 +3190,24 @@ describe("lsp regressions", () => {
 		expect(await oldOutcome).toContain("superseded during initialization");
 	});
 
+	it("allows a checkout to be rediscovered after reload times out during its initialization", async () => {
+		const config = { ...FAKE_TS, workspaceRoot: { path: path.join(cwd, "repo"), localBinaries: false } };
+		const oldServer = installFakeLsp(() => {});
+		const oldOutcome = lspClient.getOrCreateClient(config, cwd).then(() => "resolved", String);
+		const initialize = await oldServer.waitFor("initialize");
+		const controller = new AbortController();
+		const cleanup = lspClient.shutdownStaleClients(cwd, [], controller.signal);
+		controller.abort(new Error("reload cancelled"));
+		await expect(cleanup).rejects.toBeInstanceOf(ToolAbortError);
+		oldServer.reply(initialize, { capabilities: {} });
+		expect(await oldOutcome).toContain("superseded during initialization");
+
+		await lspClient.shutdownStaleClients(cwd, []);
+		const replacement = fakeServer();
+		await startClient(config);
+		expect(replacement.messages("initialize")).toHaveLength(1);
+	});
+
 	it("reload invalidates the per-cwd config cache so a newly written lsp.json is observed (#3546)", async () => {
 		// `getConfig` caches the first `loadConfig` per cwd; creating `.omp/lsp.json` afterwards left the tool
 		// stuck on "No language servers configured". Both `reload *` and a bare `reload` must re-read config.

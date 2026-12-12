@@ -21,6 +21,7 @@ import {
 } from "../../src/daemon/protocol";
 import { openDaemonTouch } from "../../src/daemon/touch-client";
 import { SESSION_LEASES_KIND } from "../../src/session/move-control";
+import { tryAcquireSessionLease } from "../../src/session/lease-client";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
 import { filesHolding, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
@@ -66,7 +67,7 @@ async function openUnit(
 type WireResponse = { id?: string; ok?: boolean; result?: unknown; error?: string };
 
 /** A control connection that presents `build` in its hello. */
-async function wireClient(build: string) {
+async function wireClient(build: string, sessionLeaseRecovery?: true) {
 	const token = (await fs.readFile(daemonTokenPath(), "utf8")).trim();
 	const conn = await IpcConnection.connect(daemonEndpoint(), { framing: "lines", timeoutMs: 2_000 });
 	const responses = new Map<string, WireResponse>();
@@ -92,7 +93,7 @@ async function wireClient(build: string) {
 	const hello: DaemonHello = {
 		v: DAEMON_PROTOCOL_VERSION,
 		token,
-		client: { pid: process.pid, build, exe: resolveCliEntryCmd() },
+		client: { pid: process.pid, build, exe: resolveCliEntryCmd(), sessionLeaseRecovery },
 	};
 	conn.send(JSON.stringify(hello));
 	await welcome.promise;
@@ -178,6 +179,39 @@ it("keeps a move's fence through publication instead of upgrading under its coor
 		newer.close();
 	}
 });
+
+it("hands off an idle writer only when both writer and successor support recovery", async () => {
+	const client = await daemonClient();
+	const profile = harness.dir;
+	const lease = tryAcquireSessionLease("open", profile);
+	if (!lease) throw new Error("Could not acquire the initial session");
+	const legacy = { profile, key: "session:legacy" };
+	const incompatible = await wireClient("999.0.0+1");
+	const newer = await wireClient("999.0.0+1", true);
+	try {
+		expect(await client.call(SESSION_LEASES_KIND, "claim", legacy)).toBe(true);
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+		await client.call(SESSION_LEASES_KIND, "release", legacy);
+		await closeDaemonClient();
+		expect(await incompatible.request({ op: "upgrade" })).toEqual({ reexec: false, reason: "busy" });
+		expect(await newer.request({ op: "upgrade" })).toEqual({ reexec: true });
+		await newer.closed;
+		const after = await waitFor(() => probeDaemon(), "the session worker to reconnect", 15_000);
+		harness.track(after.welcome.daemon.pid);
+		try {
+			const params = { profile, key: "session:open" };
+			expect(await after.call(SESSION_LEASES_KIND, "claim", params)).toBe(false);
+			lease.release();
+			expect(await after.call(SESSION_LEASES_KIND, "claim", params)).toBe(true);
+		} finally {
+			after.close();
+		}
+	} finally {
+		incompatible.close();
+		newer.close();
+		lease.release();
+	}
+}, 30_000);
 
 describe.skipIf(process.platform === "win32")("daemon in-place re-exec", () => {
 	it("keeps exec-surviving units, their state and logs across an upgrade, loses and repeats no streamed output, and never downgrades", async () => {

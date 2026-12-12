@@ -155,6 +155,7 @@ import { loadPinnedSessionIds, sortPinnedFirst } from "./session-pins";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
+	type SessionClaimRelease,
 	SessionFileMissingError,
 	type SessionStorage,
 	type SessionStorageWriter,
@@ -1073,7 +1074,7 @@ export interface SessionClaimHandle {
  */
 interface OwnedSessionClaim {
 	readonly sessionId: string;
-	release: (() => void) | undefined;
+	release: SessionClaimRelease | undefined;
 	refs: number;
 }
 
@@ -1596,7 +1597,10 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (!this.#persist || !sessionFile || !this.#storage.claimSession) return;
 		const current = this.#sessionClaim;
-		if (current?.sessionId === sessionId && current.release) return;
+		if (current?.sessionId === sessionId && current.release) {
+			current.release.assertHeld?.();
+			return;
+		}
 		SessionManager.#releaseClaimRef(current);
 		// The storage also checks that the path still holds this session: if
 		// another session was moved onto it, the claim fails and the next write
@@ -1621,7 +1625,11 @@ export class SessionManager {
 	 * rewrites never race the other process's appends.
 	 */
 	#sessionOwnedElsewhere(): boolean {
-		if (this.#released || this.#sessionFileRelocating) return false;
+		if (this.#released) return false;
+		if (this.#sessionFileRelocating) {
+			this.#sessionClaim?.release?.assertHeld?.();
+			return false;
+		}
 		this.#claimSession();
 		const claim = this.#sessionClaim;
 		return claim !== undefined && claim.sessionId === this.#sessionId && claim.release === undefined;
@@ -1986,7 +1994,11 @@ export class SessionManager {
 				? this.#moveOffSessionFile("open-elsewhere")
 				: sessionFile;
 		const body = this.#serializeBody();
-		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
+		const options = {
+			expectedSize: this.#expectedDiskSize,
+			commitGuard,
+			assertSessionHeld: this.#sessionClaim?.release?.assertHeld,
+		};
 		try {
 			await (this.#storage.writeLinesAtomic
 				? this.#storage.writeLinesAtomic(target, body.lines, options)
@@ -2296,6 +2308,7 @@ export class SessionManager {
 				const body = this.#serializeBody();
 				const options = {
 					expectedSize: this.#expectedDiskSize,
+					assertSessionHeld: this.#sessionClaim?.release?.assertHeld,
 					commitGuard: () => !this.#released && this.#diskEpoch === epoch,
 				};
 				try {
@@ -2425,22 +2438,22 @@ export class SessionManager {
 		// The first durable entry after draft consumption races the old manager's
 		// close-time GC. Serialize that one transition with the GC; once any
 		// durable entry exists, later appends cannot satisfy its delete predicate.
-		if (
-			this.#storage.withSessionFileLockSync &&
-			this.#draftOnlySessionCleanupArmed &&
-			!isDraftOnlyMetadataEntry(entry) &&
-			this.#entries.every(candidate => candidate === entry || isDraftOnlyMetadataEntry(candidate))
-		) {
-			try {
+		try {
+			if (
+				this.#storage.withSessionFileLockSync &&
+				this.#draftOnlySessionCleanupArmed &&
+				!isDraftOnlyMetadataEntry(entry) &&
+				this.#entries.every(candidate => candidate === entry || isDraftOnlyMetadataEntry(candidate))
+			) {
 				this.#storage.withSessionFileLockSync(this.#sessionFile, () => this.#appendToCurrentSessionFile(entry));
-			} catch (err) {
-				this.#fileIsCurrent = false;
-				this.#rewriteRequired = true;
-				this.#noteDiskFailure(err);
+			} else {
+				this.#appendToCurrentSessionFile(entry);
 			}
-			return;
+		} catch (err) {
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+			this.#noteDiskFailure(err);
 		}
-		this.#appendToCurrentSessionFile(entry);
 	}
 
 	#appendToCurrentSessionFile(entry: SessionEntry): void {
@@ -2595,9 +2608,11 @@ export class SessionManager {
 					// the entry: its loop writes the whole transcript again when the
 					// title changed while its body published.
 					if (!this.#landedRewriteHolds(sessionFile, entry)) {
+						this.#sessionClaim?.release?.assertHeld?.();
 						await this.#appendWriter().append(line);
 						this.#recordDurableAppend(line);
 					}
+					this.#sessionClaim?.release?.assertHeld?.();
 					await this.#storage.updateSessionTitle(sessionFile, update);
 					if (this.#diskEpoch === epoch) this.#fileIsCurrent = true;
 				} catch {

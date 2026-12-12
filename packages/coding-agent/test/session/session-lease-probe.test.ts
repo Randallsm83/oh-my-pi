@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -8,9 +10,11 @@ import {
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { daemonClient } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
+import { moduleStateDir } from "../../src/daemon/paths";
 import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
+import { useTempAgentDir } from "../helpers/session-dirs-3";
 
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
@@ -146,5 +150,115 @@ describe("session lease bridge", () => {
 		const next = tryAcquireSessionLease(id);
 		expect(next).not.toBeNull();
 		next!.release();
+	}, 30_000);
+});
+
+describe("managed session writer", () => {
+	const dirs = useTempAgentDir("omp-lease-restart-");
+
+	it("refuses appends and rewrites when a fresh bridge cannot recover the cached session claims", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		const first = await daemonClient();
+		const profile = getSessionsDir();
+		const appender = SessionManager.create(dirs.cwd);
+		const rewriter = SessionManager.create(dirs.cwd);
+		const journals = [appender, rewriter];
+		for (const journal of journals) {
+			await journal.ensureOnDisk();
+			const key = `session:${journal.getSessionId()}`;
+			expect(await first.call(SESSION_LEASES_KIND, "claim", { profile, key })).toBe(false);
+		}
+		const file = appender.getSessionFile()!;
+		const saved = fs.readFileSync(file, "utf8");
+		// Lose only the daemon's reservations. Neither manager has opened an append descriptor.
+		const state = moduleStateDir(SESSION_LEASES_KIND);
+		fs.renameSync(state, `${state}.lost`);
+		await first.request({ op: "shutdown" });
+		await closeDaemonClient();
+		await waitFor(() => !isAlive(first.welcome.daemon.pid), "isolated daemon shutdown");
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		for (const journal of journals) {
+			const id = journal.getSessionId();
+			const session = { id, file: journal.getSessionFile()! };
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", { profile, key: `session:${id}`, session })).toBe(true);
+		}
+		// A failing old bridge would reject even an unguarded publish. Wait for a working replacement.
+		const marker = Bun.randomUUIDv7();
+		await peer.call(SESSION_LEASES_KIND, "claim", { profile, key: `session:${marker}` });
+		await waitFor(() => isSessionLeaseHeld(marker) === true, "fresh lease bridge");
+		const lost = /lease daemon connection was lost/;
+		try {
+			appender.appendMessage({ role: "user", content: "not ours", timestamp: 1 });
+			await expect(appender.flush()).rejects.toThrow(lost);
+			// The retry takes the synchronous full-rewrite path.
+			appender.appendMessage({ role: "user", content: "still not ours", timestamp: 2 });
+			await expect(appender.flush()).rejects.toThrow(lost);
+			expect(fs.readFileSync(file, "utf8")).toBe(saved);
+			await expect(rewriter.rewriteEntries()).rejects.toThrow(lost);
+		} finally {
+			for (const journal of journals) await expect(journal.close()).rejects.toThrow(lost);
+		}
+	}, 30_000);
+
+	it("keeps writing, excludes other owners and honors move freezes after daemon replacement", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		let peer = await daemonClient();
+		const firstPid = peer.welcome.daemon.pid;
+		const journal = SessionManager.create(dirs.cwd);
+		const id = journal.getSessionId();
+		const file = journal.getSessionFile()!;
+		const profile = getSessionsDir();
+		const claims = [
+			{ profile, key: `session:${id}` },
+			{ profile, key: `publish:${file}` },
+		];
+		const append = (content: string, timestamp: number) => {
+			journal.appendMessage({ role: "user", content, timestamp });
+		};
+		try {
+			await journal.ensureOnDisk();
+			append("before restart", 1);
+			await journal.flush();
+			// Both the session and its open append descriptor must already belong to the worker.
+			for (const claim of claims) expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(false);
+
+			process.kill(firstPid, "SIGKILL");
+			await closeDaemonClient();
+			await waitFor(() => !isAlive(firstPid), "private session daemon exit", 5_000);
+			peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			expect(peer.welcome.daemon.pid).not.toBe(firstPid);
+
+			append("after restart", 2);
+			await journal.flush();
+			for (const claim of claims) expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(false);
+
+			const { token, owners } = await peer.call<{ token: string; owners: SessionOwnerInfo[] }>(
+				SESSION_LEASES_KIND,
+				"beginMove",
+				{ profile },
+			);
+			try {
+				expect(owners).toContainEqual({ id, file, cwd: dirs.cwd, directories: [] });
+				const signal = AbortSignal.timeout(5_000);
+				await peer.call(SESSION_LEASES_KIND, "freeze", { token, ids: [id] }, { signal });
+				expect(() => append("blocked", 3)).toThrow("frozen");
+			} finally {
+				await peer.call(SESSION_LEASES_KIND, "endMove", { token }, { signal: AbortSignal.timeout(5_000) });
+			}
+			append("after thaw", 4);
+		} finally {
+			await journal.close();
+		}
+		const entries = await loadEntriesFromFile(file);
+		const turns = entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+		);
+		expect(turns).toEqual(["before restart", "after restart", "after thaw"]);
+		for (const claim of claims) {
+			expect(await peer.call(SESSION_LEASES_KIND, "claim", claim)).toBe(true);
+			await peer.call(SESSION_LEASES_KIND, "release", claim);
+		}
 	}, 30_000);
 });

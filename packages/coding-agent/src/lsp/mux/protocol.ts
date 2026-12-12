@@ -43,6 +43,9 @@ export const LSP_UNRESERVE_METHOD = "unreserve";
  */
 export const MUX_RESTART_METHOD = "omp/muxRestartServer";
 
+/** Bracket a client-side diagnostics wait. Older muxes forward it, so use an ignorable LSP notification. */
+export const MUX_DIAGNOSTIC_WAIT_METHOD = "$/omp/diagnosticWait";
+
 /**
  * Last frame the module writes on each tunnel bound to a server that just
  * exited, before closing it: carries the real exit code and stderr tail,

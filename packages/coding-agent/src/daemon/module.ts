@@ -10,7 +10,7 @@
  * Module code runs on the daemon's event loop: async I/O only. Blocking or
  * crash-prone work (ONNX, Python, user code) goes in a child process.
  */
-import type { ProcSpec, UnitPolicy, UnitScope, UnitSnapshot } from "./protocol";
+import type { DaemonHello, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot } from "./protocol";
 
 /** The client a request came from. */
 export interface ModuleClient {
@@ -112,8 +112,8 @@ export interface ModuleUnit {
 	pids(): number[];
 	/** Resolves once the unit accepts tunnels and calls. */
 	ready: Promise<void>;
-	/** In-flight work; a busy unit is never idle-stopped or evicted. */
-	busy(): boolean;
+	/** Keep attached resources alive for idle/eviction checks; only interruptible work blocks an upgrade. */
+	busy(reason?: "upgrade"): boolean;
 	/** A client attached. `channel` selects a sub-stream when the unit has several. */
 	attach(tunnel: ModuleTunnel, channel: string | undefined): void | Promise<void>;
 	/** A lease was released or its connection closed. */
@@ -153,7 +153,7 @@ export interface DaemonModule {
 	/** A client connection closed. */
 	disconnected?(client: ModuleClient): void;
 	/** A planned re-exec would discard non-transferable live state. Unexpected daemon exits remain possible. */
-	blocksUpgrade?(): boolean;
+	blocksUpgrade?(successor?: DaemonHello["client"]): boolean;
 	/** Daemon is stopping or being replaced. */
 	dispose?(): Promise<void>;
 }

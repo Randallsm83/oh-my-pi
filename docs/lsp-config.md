@@ -10,14 +10,16 @@ Source of truth in code:
 
 ## Auto-detection
 
-OMP starts from the built-in server definitions, applies config overrides, then keeps enabled servers that meet both conditions:
+At startup, OMP applies config overrides to the built-in definitions and selects enabled servers that meet both conditions:
 
 1. The current working directory contains at least one of the server's `rootMarkers`.
 2. The server binary is available — checked in supported project-local bin directories first (for example `node_modules/.bin/`, Python virtual environments, Ruby binstubs, and project `bin/` for Go), then `$PATH`. A `command` containing a path separator is used as written and never joined onto a project bin directory. With `lsp.localBinaries: false`, only `$PATH` is searched.
 
 Root-marker detection at startup is cwd-only; it does not search parent directories. Wildcard markers such as `*.cabal` match entries directly inside the cwd and do not recurse. No configuration is required for common setups; see [`defaults.json`](../packages/coding-agent/src/lsp/defaults.json) for the full built-in set.
 
-When the server's directory holds a Python virtual environment (`.venv/` or `venv/` with a `pyvenv.cfg`), the server starts with it activated: `VIRTUAL_ENV` points at it and its `bin/` (`Scripts\` on Windows) leads `PATH`. Python servers such as pyright then resolve the project's installed packages without any `venvPath` setting.
+For a file request or write diagnostic, OMP also checks for markers above the file. A package marker can select a server without changing the workspace root. If the file belongs to a separate Git checkout, marker lookup stops at that checkout's root, and the selected server starts there rather than in the parent workspace. Symlinks and Windows mounts resolve to the same physical checkout.
+
+For files outside the physical session directory, OMP does not search the other project's local bin directories or activate its Python environment. For eligible local workspaces with a `.venv/` or `venv/` containing `pyvenv.cfg`, OMP sets `VIRTUAL_ENV` and prepends the environment's `bin/` (`Scripts\` on Windows) to `PATH`. Python servers such as pyright can then find installed packages without a `venvPath` setting.
 
 ## Config file locations
 
@@ -81,7 +83,7 @@ or (flat, without the `servers` wrapper):
 Top-level keys:
 
 - `servers` — map of server name to `ServerConfig` (optional wrapper; flat form is equivalent)
-- `idleTimeoutMs` — shut down idle language servers after this many milliseconds; defaults to `900000` (15 minutes) when omitted; zero or negative disables idle shutdown
+- `idleTimeoutMs` — disconnect idle clients on the first one-minute sweep after this interval. The default is `900000` (15 minutes); zero or negative disables idle disconnection. The daemon separately keeps an initialized shared server available for reuse for one minute after its last client disconnects.
 
 Do not mix wrapped and flat server entries: when `servers` is an object, sibling keys other than `idleTimeoutMs` are not treated as servers.
 
@@ -202,7 +204,7 @@ New native-format servers require non-empty `command`, `fileTypes`, and `rootMar
 
 ### Set a global idle timeout
 
-Shut down language servers that have been inactive for more than five minutes:
+Disconnect clients that have been idle for more than five minutes:
 
 ```json
 {

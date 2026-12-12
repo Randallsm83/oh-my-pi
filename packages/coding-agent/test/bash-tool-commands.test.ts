@@ -15,6 +15,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/types";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -465,6 +466,8 @@ const zshPath = Bun.which("zsh");
 
 describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 	it("keeps a tool-command line on the embedded engine while plain lines run in the user shell", async () => {
+		// Without an explicit shellPath the executor can prefer the host's SHELL over getShellConfig.
+		using _shellPath = spyOn(cfgShellPath, "get").mockReturnValue(zshPath!);
 		const shellConfig = spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 			shell: zshPath!,
 			args: ["-c"],
@@ -497,6 +500,7 @@ describe.skipIf(!zshPath)("tool commands under bash.userShell", () => {
 	});
 
 	it("keeps a line that backgrounds a job on the embedded engine, which reports the job", async () => {
+		using _shellPath = spyOn(cfgShellPath, "get").mockReturnValue(zshPath!);
 		const shellConfig = spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 			shell: zshPath!,
 			args: ["-c"],

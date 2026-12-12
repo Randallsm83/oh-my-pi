@@ -51,13 +51,19 @@ jobs:
               skip_global_compinit: "1"
            run: |
               test -s "$RUNNER_TEMP/fork-tests" || { echo "::error::No fork tests found"; exit 1; }
+              failed=0
               while IFS= read -r -d '' file; do
                 echo "Testing $file"
                 package=${file%%/test/*}
                 (cd "$package" && bun test --timeout 30000 --only-failures "./${file#"$package"/}" </dev/null) 2>&1 \
-                  | sed -E 's/\x1b\[[0-9;]*m//g' | tee "$RUNNER_TEMP/bun-test.log"
+                  | sed -E 's/\x1b\[[0-9;]*m//g' | tee "$RUNNER_TEMP/bun-test.log" || {
+                  echo "::error::Test command failed in $file"
+                  failed=1
+                  continue
+                }
                 grep -Eq '^[[:space:]]*[1-9][0-9]* pass[[:space:]]*$' "$RUNNER_TEMP/bun-test.log" || {
                   echo "::error::No passing tests in $file"
-                  exit 1
+                  failed=1
                 }
               done < "$RUNNER_TEMP/fork-tests"
+              exit "$failed"

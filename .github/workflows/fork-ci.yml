@@ -47,6 +47,8 @@ jobs:
            shell: bash
            env:
               PI_TEST_RUNTIME: "1"
+              # Ubuntu's system zshrc can prompt before the test's own .zshrc runs.
+              skip_global_compinit: "1"
            run: |
               test -s "$RUNNER_TEMP/fork-tests" || { echo "::error::No fork tests found"; exit 1; }
               while IFS= read -r -d '' file; do

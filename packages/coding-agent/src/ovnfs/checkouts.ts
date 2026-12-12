@@ -7,6 +7,7 @@
  * const reply = await newCheckout("ovnfs", { dir: repoRoot, name: "wt-fix-1a2b3c4", session: sessionId });
  * await removeCheckout("ovnfs", reply.checkout.name);
  */
+import * as fs from "node:fs/promises";
 import { callSocket, OvnfsError, socketFeatures } from "./client";
 import { forgetDaemon, startDaemon } from "./daemon";
 
@@ -28,6 +29,11 @@ export interface NewReply {
 	checkout: { name: string; path: string; base: string; created: string };
 	/** How the folder was captured; absent for a checkout from a snapshot. */
 	capture?: { root: string; repos: string[] | null };
+}
+
+/** ovnfs cannot open Windows volume mount points by alias. Bun's non-native realpathSync preserves that alias. */
+export async function checkoutSource(dir: string): Promise<string> {
+	return process.platform === "win32" ? fs.realpath(dir) : dir;
 }
 
 /**

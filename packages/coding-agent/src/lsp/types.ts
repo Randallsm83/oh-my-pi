@@ -340,6 +340,8 @@ export interface ServerConfig {
 	watchFiles?: boolean;
 	/** Resolved absolute path to the command binary (set during config loading) */
 	resolvedCommand?: string;
+	/** Physical checkout and its effective binary policy, never read from project configuration. */
+	workspaceRoot?: { path: string; localBinaries: boolean };
 	/**
 	 * Custom linter client factory. If provided, creates a custom client instead of using LSP.
 	 * The client handles format/lint operations. Useful for tools with buggy LSP implementations.
@@ -428,6 +430,8 @@ export interface DocumentBuildStatus {
 export interface LspClient {
 	name: string;
 	cwd: string;
+	/** Session owning a client rooted in another checkout. */
+	sessionCwd?: string;
 	config: ServerConfig;
 	proc: LspTransport;
 	requestId: number;

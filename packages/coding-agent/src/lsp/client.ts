@@ -324,7 +324,7 @@ async function connectSharedLspTransport(opts: {
 
 /**
  * Configure the global fallback idle timeout for LSP clients (used in tests/overrides).
- * When unset, each client evaluates against its workspace config (`getIdleTimeoutMs(client.cwd)`).
+ * When unset, each client evaluates against its owning session's configuration.
  * @param ms - Timeout in milliseconds, or null/undefined to disable global override
  */
 export function setIdleTimeout(ms: number | null | undefined): void {
@@ -351,14 +351,18 @@ export function isIdleClient(client: LspClient, now: number, timeoutMs: number):
 	return now - client.lastActivity > timeoutMs;
 }
 
+function clientSessionCwd(client: LspClient): string {
+	return client.sessionCwd ?? client.cwd;
+}
+
 function hasConfiguredIdleTimeout(client?: LspClient): boolean {
 	if (idleTimeoutMs && idleTimeoutMs > 0) return true;
 	if (client) {
-		const timeoutMs = getIdleTimeoutMs(client.cwd);
+		const timeoutMs = getIdleTimeoutMs(clientSessionCwd(client));
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	for (const c of clients.values()) {
-		const timeoutMs = getIdleTimeoutMs(c.cwd);
+		const timeoutMs = getIdleTimeoutMs(clientSessionCwd(c));
 		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	return false;
@@ -396,7 +400,7 @@ function maybeStopIdleChecker(): void {
 export async function checkIdleClients(): Promise<void> {
 	const now = Date.now();
 	for (const [key, client] of Array.from(clients.entries())) {
-		const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(client.cwd);
+		const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(clientSessionCwd(client));
 		if (timeoutMs && timeoutMs > 0 && isIdleClient(client, now, timeoutMs)) {
 			await shutdownClient(key);
 		}
@@ -967,7 +971,12 @@ async function workspaceFolderToAdd(
 	canonical = false,
 ): Promise<string | undefined> {
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
+	const folder = canonical
+		? await foreignCheckoutForRealPath(client.cwd, filePath)
+		: await foreignCheckout(client, filePath);
+	// A move out of a nested repository must not add the entire parent workspace to its server.
+	if (folder && client.config.workspaceRoot && isPathInsideWorkspace(client.cwd, folder)) return undefined;
+	return folder;
 }
 
 /**
@@ -1175,7 +1184,7 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 	}
 
 	try {
-		await applyWorkspaceEditWithLsp(params.edit, client.cwd);
+		await applyWorkspaceEditWithLsp(params.edit, clientSessionCwd(client));
 		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
@@ -1229,7 +1238,7 @@ async function reconcileExecutedChanges(
 	const { finalUris, deletedRoots, watchedFiles } = workspaceEditChanges(executed);
 	const workspace = path.resolve(cwd);
 	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
+		client => client.status === "ready" && path.resolve(clientSessionCwd(client)) === workspace,
 	);
 
 	for (const activeClient of activeClients) {
@@ -1643,6 +1652,7 @@ const EXIT_TIMEOUT_MS = 1_000;
 function clientKey(config: ServerConfig, cwd: string): string {
 	const spawnCommand = config.resolvedCommand ?? config.command;
 	const identity = stableStringifyJson([
+		config.workspaceRoot ?? null,
 		config.args ?? [],
 		config.initOptions ?? null,
 		config.settings ?? null,
@@ -1687,7 +1697,11 @@ export function shutdownStaleClients(
 		);
 		for (const [key] of stalePending) invalidatedClientKeys.add(key);
 		for (const client of clients.values()) {
-			if (path.resolve(client.cwd) === resolvedCwd && !fresh.has(client.name)) {
+			if (
+				!client.config.workspaceRoot &&
+				path.resolve(clientSessionCwd(client)) === resolvedCwd &&
+				!fresh.has(client.name)
+			) {
 				invalidatedClientKeys.add(client.name);
 			}
 		}
@@ -1702,7 +1716,7 @@ export function shutdownStaleClients(
 		);
 
 		const stale = Array.from(clients.values()).filter(
-			client => path.resolve(client.cwd) === resolvedCwd && !fresh.has(client.name),
+			client => path.resolve(clientSessionCwd(client)) === resolvedCwd && !fresh.has(client.name),
 		);
 		const results = await Promise.all(stale.map(client => shutdownClientServer(client)));
 		const failed = stale.filter((_client, index) => results[index] !== true);
@@ -1758,9 +1772,10 @@ export async function getOrCreateClient(
 	signal?: AbortSignal,
 ): Promise<LspClient> {
 	const key = clientKey(config, cwd);
-	// Check if client already exists
+	const reloadBarrier = clientReloadBarriers.size ? clientReloadBarriers.get(path.resolve(cwd)) : undefined;
 	const existingClient = clients.get(key);
-	if (existingClient && !invalidatedClientKeys.has(key)) {
+	// Checkout servers are rediscovered on demand, so wait for teardown instead of permanently retiring their keys.
+	if (existingClient && !invalidatedClientKeys.has(key) && !(config.workspaceRoot && reloadBarrier)) {
 		existingClient.lastActivity = Date.now();
 		maybeStartIdleChecker(existingClient);
 		return existingClient;
@@ -1776,7 +1791,6 @@ export async function getOrCreateClient(
 	}
 
 	// Do not start a fresh identity until superseded processes are confirmed stopped.
-	const reloadBarrier = clientReloadBarriers.get(path.resolve(cwd));
 	if (reloadBarrier) {
 		try {
 			await untilAborted(signal, reloadBarrier);
@@ -1810,6 +1824,7 @@ export async function getOrCreateClient(
 	// Create new client with lock
 	const lockToken = Symbol();
 	const clientPromise = (async () => {
+		const workspaceRoot = config.workspaceRoot?.path ?? cwd;
 		const baseCommand = config.resolvedCommand ?? config.command;
 		const baseArgs = config.args ?? [];
 		// Sent in both the daemon open params and `initialize`: a reused shared server
@@ -1825,7 +1840,8 @@ export async function getOrCreateClient(
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
 		const { command, args } = wrapped;
-		const venvEnv = await virtualEnvOverlay(cwd);
+		const venvEnv =
+			config.workspaceRoot?.localBinaries === false ? undefined : await virtualEnvOverlay(workspaceRoot);
 		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
 		// Prefer the daemon-shared server unless an external lspmux wrapper is
@@ -1833,12 +1849,12 @@ export async function getOrCreateClient(
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal })
+				? await connectSharedLspTransport({ command, args, cwd: workspaceRoot, env, initializationOptions, signal })
 				: null;
 		const proc =
 			sharedProc ??
 			ptree.spawn([command, ...args], {
-				cwd,
+				cwd: workspaceRoot,
 				stdin: "pipe",
 				detached: process.platform !== "win32",
 				env: env ? { ...Bun.env, ...env } : undefined,
@@ -1847,7 +1863,8 @@ export async function getOrCreateClient(
 		const projectLoad = createProjectLoad();
 		const client: LspClient = {
 			name: key,
-			cwd,
+			cwd: workspaceRoot,
+			sessionCwd: cwd,
 			proc,
 			config,
 			requestId: 0,
@@ -1910,8 +1927,8 @@ export async function getOrCreateClient(
 				"initialize",
 				{
 					processId: process.pid,
-					rootUri: fileToUri(cwd),
-					rootPath: cwd,
+					rootUri: fileToUri(workspaceRoot),
+					rootPath: workspaceRoot,
 					capabilities: client.config.watchFiles === false ? CLIENT_CAPABILITIES : WATCHING_CLIENT_CAPABILITIES,
 					initializationOptions,
 					workspaceFolders: currentWorkspaceFolders(client),
@@ -1974,7 +1991,11 @@ export async function getOrCreateClient(
 	})().finally(() => {
 		// Cleared on every settlement, including failures before `initialize` (a cancelled
 		// shared-server attach), so a later call starts afresh instead of inheriting this rejection.
-		if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
+		if (clientLocks.get(key)?.token === lockToken) {
+			clientLocks.delete(key);
+			// Even if reload timed out, keep the tombstone only until this initializer can no longer publish.
+			if (config.workspaceRoot && invalidatedClientKeys.delete(key)) initFailures.delete(key);
+		}
 	});
 
 	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken });
@@ -2506,7 +2527,7 @@ export async function notifyWorkspaceWatchedFiles(
 
 	const workspace = path.resolve(cwd);
 	const activeClients = Array.from(clients.values()).filter(
-		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
+		client => client.status === "ready" && path.resolve(clientSessionCwd(client)) === workspace,
 	);
 	if (activeClients.length === 0) return;
 
@@ -3033,6 +3054,7 @@ export interface LspServerStatus {
 	name: string;
 	status: "connecting" | "ready" | "error";
 	fileTypes: string[];
+	workspaceRoot?: string;
 	error?: string;
 	/** Open work-done progress (import, indexing) while the server is still analyzing; see {@link describeActiveProgress}. */
 	progress?: string;
@@ -3041,16 +3063,23 @@ export interface LspServerStatus {
 }
 
 /**
- * Get status of all active LSP clients.
+ * Get status of active LSP clients, optionally limited to their owning session directory.
  */
-export function getActiveClients(): LspServerStatus[] {
-	return Array.from(clients.values()).map(client => ({
-		name: client.config.command,
-		status: client.status,
-		fileTypes: client.config.fileTypes,
-		progress: describeActiveProgress(client),
-		identitySplit: client.proc.identitySplit,
-	}));
+export function getActiveClients(cwd?: string): LspServerStatus[] {
+	const active: LspServerStatus[] = [];
+	const owner = cwd === undefined ? undefined : path.resolve(cwd);
+	for (const client of clients.values()) {
+		if (owner !== undefined && path.resolve(clientSessionCwd(client)) !== owner) continue;
+		active.push({
+			name: client.config.command,
+			status: client.status,
+			fileTypes: client.config.fileTypes,
+			workspaceRoot: client.config.workspaceRoot?.path,
+			progress: describeActiveProgress(client),
+			identitySplit: client.proc.identitySplit,
+		});
+	}
+	return active;
 }
 
 // =============================================================================

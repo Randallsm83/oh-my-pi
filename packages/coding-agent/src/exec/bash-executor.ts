@@ -906,7 +906,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		color: colorOutput,
 	});
 	if (usePty) commandEnv = buildUserShellPtyEnv(shellEnv, commandEnv);
-	scopeShellEnv(commandEnv, useExternalUserShell ? shell : undefined);
+	scopeShellEnv(commandEnv, useExternalUserShell ? shell : undefined, preflight.env);
 	// The per-command env is applied as OVERRIDES on top of the parent process
 	// env, so it can add a variable but never remove one omp itself inherited: a
 	// NO_COLOR in omp's own environment would survive and silently defeat

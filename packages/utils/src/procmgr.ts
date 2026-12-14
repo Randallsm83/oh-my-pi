@@ -34,26 +34,42 @@ let capturedChildShellEnv: Record<string, string> | undefined;
  * Only the launcher's managed shell gets its bootstrap subset, as per-run
  * overrides rather than cached session state or command-line assignments.
  */
-export function scopeShellEnv(env: Record<string, string>, externalShell?: string): void {
+export function scopeShellEnv(
+	env: Record<string, string>,
+	externalShell?: string,
+	overrides?: Record<string, string>,
+): void {
 	const policy = Bun.env.OMP_SHELL_PRIVATE_ENV;
 	if (!policy) return;
 	const windows = process.platform === "win32";
 	const names = policy.split(/\s+/).filter(isValidEnvName);
 	const excluded = new Set(windows ? names.map(name => name.toUpperCase()) : names);
+	const zdot = Bun.env.ZDOTDIR;
+	let redirected = false;
+	const explicit: string[] = [];
 	for (const key in env) {
-		if (excluded.has(windows ? key.toUpperCase() : key)) delete env[key];
+		const name = windows ? key.toUpperCase() : key;
+		if (name === "ZDOTDIR" && env[key] !== zdot) redirected = true;
+		if (!excluded.has(name)) continue;
+		// A project can supply its own value, but copying the host environment isn't a grant.
+		if (overrides && Object.hasOwn(overrides, key) && env[key] !== Bun.env[key]) explicit.push(name);
+		else delete env[key];
 	}
 
+	if (externalShell) env.OMP_SHELL_EXPLICIT_ENV = explicit.join(" ");
 	const managed = Bun.env.OMP_SHELL_PRIVATE_ZSH;
 	const subset = Bun.env.OMP_SHELL_ZSH_ENV;
 	if (!externalShell || !managed || !path.isAbsolute(managed) || !subset || Bun.env.OMP_AGENT_SHELL !== "1") return;
 	const matches = windows
 		? externalShell.replaceAll("\\", "/").toLowerCase() === managed.replaceAll("\\", "/").toLowerCase()
 		: externalShell === managed;
-	if (!matches) return;
+	if (!matches || !zdot || !path.isAbsolute(zdot) || redirected) return;
+	// A persistent command may have changed ZDOTDIR since the launcher checked it.
+	env.ZDOTDIR = zdot;
 	env.OMP_AGENT_SHELL = "1";
 	for (const name of subset.split(/\s+/)) {
-		if (!isValidEnvName(name) || !excluded.has(windows ? name.toUpperCase() : name)) continue;
+		const key = windows ? name.toUpperCase() : name;
+		if (!isValidEnvName(name) || !excluded.has(key) || explicit.includes(key)) continue;
 		const value = Bun.env[name];
 		if (value !== undefined) env[name] = value;
 	}

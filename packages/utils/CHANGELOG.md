@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Shell configurations omit variables named in `OMP_SHELL_PRIVATE_ENV` without removing them from the host process.
+
 ## [19.6.0] - 2026-12-12
 
 ### Fixed

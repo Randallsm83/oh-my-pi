@@ -576,6 +576,40 @@ try {
 			rows: 24,
 		});
 
+		it("excludes private shell variables inherited by a fresh native shell and PTY", async () => {
+			// A fresh host exercises the OS environment under the caller's overlay, even on Windows.
+			const script = `
+				import { executeShell, Shell, PtySession } from ${JSON.stringify(addonUrl)};
+				// The host resolver uses one-shot executeShell on Windows, outside child shell sessions.
+				const host = await executeShell({ command: 'test -n "$OMP_TEST_PRIVATE"' });
+				const shell = await new Shell().run({
+					command: 'test -z "\${OMP_TEST_PRIVATE+x}" && test "$OMP_TEST_NORMAL" = ok',
+				});
+				const pty = await new PtySession().startArgv({
+					application: process.execPath, cols: 80, rows: 24, timeoutMs: 5000,
+					args: ["-e", "process.exit('OMP_TEST_PRIVATE' in process.env || process.env.OMP_TEST_NORMAL !== 'ok' ? 1 : 0)"],
+				});
+				process.stdout.write(JSON.stringify([shell.exitCode, pty.exitCode, host.exitCode, "OMP_TEST_PRIVATE" in process.env]));
+			`;
+			const { stdout, stderr, exitCode } = await evalScript(script, {
+				cwd: testDir,
+				env: {
+					SystemRoot: process.env.SystemRoot,
+					HOME: testDir,
+					USERPROFILE: testDir,
+					TEMP: testDir,
+					TMP: testDir,
+					PATH: path.dirname(process.execPath),
+					OMP_SHELL_PRIVATE_ENV: "OMP_TEST_PRIVATE",
+					OMP_TEST_PRIVATE: crypto.randomUUID(),
+					OMP_TEST_NORMAL: "ok",
+				},
+				killAfterMs: 10_000,
+			});
+			expect(exitCode, stderr).toBe(0);
+			expect(JSON.parse(stdout)).toEqual([0, 0, 0, true]);
+		}, 15_000);
+
 		it("passes executable arguments without shell quoting", async () => {
 			const script = path.join(testDir, "pty-argv.ts");
 			const expected = ["argument with spaces", 'quote"inside', "backslash\\end"];

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Shell sessions and PTYs now exclude inherited variables named in `OMP_SHELL_PRIVATE_ENV` before applying per-command overrides.
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

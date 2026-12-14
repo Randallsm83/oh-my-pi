@@ -69,6 +69,23 @@ describe("refreshShellConfigCache", () => {
 		return JSON.parse(stdout);
 	}
 
+	it("omits private shell variables from cached service and snapshot environments without changing the host", async () => {
+		const result = await probe(
+			tempProject(""),
+			{ OMP_SHELL_PRIVATE_ENV: "OMP_TEST_PRIVATE", OMP_TEST_PRIVATE: crypto.randomUUID(), OMP_TEST_NORMAL: "ok" },
+			[
+				"const initial = getShellConfig().env;",
+				"refreshShellConfigCache();",
+				"const refreshed = getShellConfig().env;",
+				`process.stdout.write(JSON.stringify([
+					"OMP_TEST_PRIVATE" in initial, "OMP_TEST_PRIVATE" in refreshed,
+					"OMP_TEST_PRIVATE" in process.env, refreshed.OMP_TEST_NORMAL,
+				]));`,
+			],
+		);
+		expect(result).toEqual([false, false, true, "ok"]);
+	});
+
 	// Knowing which names the launcher set needs /proc/self/environ.
 	it.skipIf(process.platform !== "linux")(
 		"keeps a launcher-exported value the project's dotenv file repeats, and drops dotenv-only values",

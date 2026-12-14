@@ -48,6 +48,9 @@ use crate::{
 	vfs::VfsFs,
 };
 
+/// Whitespace-separated host variables kept out of shell sessions and PTYs.
+pub const SHELL_PRIVATE_ENV: &str = "OMP_SHELL_PRIVATE_ENV";
+
 /// A live engine session and the filesystem it runs on.
 struct ShellSessionCore {
 	session:    Session,
@@ -381,7 +384,21 @@ impl Shell {
 		shell
 	}
 
-	fn with_config(config: ShellConfig) -> Self {
+	fn with_config(mut config: ShellConfig) -> Self {
+		// A shell process (services, terminal commands) can have no session
+		// overlay. Keep the launcher policy on those shells too, without
+		// changing one-shot config commands that do not create a Shell.
+		if config
+			.session_env
+			.as_ref()
+			.is_none_or(|env| !env.contains_key(SHELL_PRIVATE_ENV))
+			&& let Ok(names) = std::env::var(SHELL_PRIVATE_ENV)
+		{
+			config
+				.session_env
+				.get_or_insert_default()
+				.insert(SHELL_PRIVATE_ENV.to_owned(), names);
+		}
 		Self {
 			session: Arc::new(TokioMutex::new(None)),
 			unit_family: Arc::default(),
@@ -1086,6 +1103,20 @@ fn session_vars(config: &ShellConfig) -> HashMap<String, String> {
 	copy_env_into(&mut vars, std::env::vars_os());
 	if let Some(env) = config.session_env.as_ref() {
 		apply_session_env(&mut vars, env);
+		// Strip both copies before sourcing a snapshot. Per-run exports are
+		// scoped to that run and never enter the persistent session image.
+		if let Some(names) = env.get(SHELL_PRIVATE_ENV) {
+			#[cfg(windows)]
+			vars.retain(|key, _| {
+				!names
+					.split_ascii_whitespace()
+					.any(|name| key.eq_ignore_ascii_case(name))
+			});
+			#[cfg(not(windows))]
+			for name in names.split_ascii_whitespace() {
+				vars.remove(name);
+			}
+		}
 	}
 	#[cfg(windows)]
 	crate::windows::configure_windows_path(&mut vars);

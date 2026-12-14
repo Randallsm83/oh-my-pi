@@ -24,7 +24,7 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { formatOutputIncompleteNotice, formatTimeoutNotice } from "../tools/details/bash";
 import { formatRawOutputNotice } from "../tools/output-meta-format";
 import { $env } from "@oh-my-pi/pi-utils/env";
-import { isCmdShell, isExecutable, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
+import { isCmdShell, isExecutable, scopeShellEnv, type ShellConfig } from "@oh-my-pi/pi-utils/procmgr";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "../tools/output-meta-format";
@@ -965,10 +965,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		}),
 	]);
 	const colorOutput = cfgBashColor.get(settings);
-	const commandEnv = buildNonInteractiveEnv(preflight.env, {
+	let commandEnv = buildNonInteractiveEnv(preflight.env, {
 		inheritLocale: options?.useUserShell === true,
 		color: colorOutput,
 	});
+	if (usePty) commandEnv = buildUserShellPtyEnv(shellEnv, commandEnv);
+	scopeShellEnv(commandEnv, useExternalUserShell ? shell : undefined);
 	// The per-command env is applied as OVERRIDES on top of the parent process
 	// env, so it can add a variable but never remove one omp itself inherited: a
 	// NO_COLOR in omp's own environment would survive and silently defeat
@@ -1050,7 +1052,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				args,
 				command: preflight.command,
 				cwd: commandCwd,
-				env: buildUserShellPtyEnv(shellEnv, commandEnv),
+				env: commandEnv,
 				pty: ptyRequest,
 				timeoutMs: resolvePtyTimeoutMs(requestedMs, interactive),
 				signal: options?.signal,

@@ -37,6 +37,7 @@ import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
+import { withEnv } from "./helpers/Ucodingagen4";
 
 // Schema default for `tools.artifactHeadBytes` (20 KB) used by the output sink.
 const ARTIFACT_HEAD_BYTES_DEFAULT = 20 * 1024;
@@ -226,6 +227,56 @@ describe("executeBash", () => {
 		for (const { trace, full } of frames) {
 			expect(JSON.parse(JSON.stringify(trace))).toEqual(JSON.parse(full!));
 		}
+	});
+
+	it("keeps private shell variables out of embedded commands and restores only the managed shell's subset", async () => {
+		const sessionKey = crypto.randomUUID();
+		const host = {
+			OMP_AGENT_SHELL: "1",
+			OMP_SHELL_PRIVATE_ENV: `${Bun.env.OMP_SHELL_PRIVATE_ENV ?? ""} OMP_TEST_TOOL_KEY OMP_TEST_HOST_KEY`,
+			OMP_SHELL_PRIVATE_ZSH: process.execPath,
+			OMP_SHELL_ZSH_ENV: "OMP_TEST_TOOL_KEY OMP_TEST_UNLISTED",
+			OMP_TEST_TOOL_KEY: crypto.randomUUID(),
+			OMP_TEST_HOST_KEY: crypto.randomUUID(),
+			OMP_TEST_UNLISTED: "host",
+		};
+		// Bun stands in for the managed bootstrap. Report presence, not the values or argv.
+		const probe = `const e = process.env;
+			process.stdout.write([Object.hasOwn(e, "OMP_TEST_TOOL_KEY"), Object.hasOwn(e, "OMP_TEST_HOST_KEY"),
+				e.OMP_TEST_UNLISTED, e.OMP_TEST_EXPORT,
+				[...process.argv, ...process.execArgv].some(a => e.OMP_TEST_TOOL_KEY && a.includes(e.OMP_TEST_TOOL_KEY))].join("/"))`;
+		const direct = `${shellQuote(process.execPath)} -e ${shellQuote(probe)}`;
+		const embedded = "false/false/session/kept/false";
+		await withEnv(host, async () => {
+			pinShell(process.execPath, { ...host, HOME: tempDir }, ["-e"]);
+			try {
+				const seed = await run(`export OMP_TEST_EXPORT=kept OMP_TEST_UNLISTED=session; ${direct}`, {
+					sessionKey,
+					env: { OMP_TEST_HOST_KEY: host.OMP_TEST_HOST_KEY },
+				});
+				expect(seed).toMatchObject({ exitCode: 0, output: embedded });
+				const external = await run(probe, { sessionKey, useUserShell: true, onTrace: () => {} });
+				expect(external).toMatchObject({ exitCode: 0, output: "true/false/session/kept/false" });
+				expect(JSON.stringify(external.trace)).not.toContain(host.OMP_TEST_TOOL_KEY);
+				const background = await run(`${direct} & wait $!`, { sessionKey });
+				expect(background).toMatchObject({ exitCode: 0, output: embedded });
+				const readSeed = `const entries = (await Bun.stdin.text()).split("\\0");
+					process.stdout.write([entries.includes("OMP_TEST_EXPORT=kept"),
+						entries.some(entry => /^OMP_TEST_(HOST|TOOL)_KEY=/.test(entry))].join("/"))`;
+				const copy = await run(`env -0 | ${shellQuote(process.execPath)} -e ${shellQuote(readSeed)}`, {
+					sessionKey: `${sessionKey}:async:service-env:probe`,
+					seedSessionKey: sessionKey,
+				});
+				expect(copy).toMatchObject({ exitCode: 0, output: "true/false" });
+				for (const override of [{ OMP_AGENT_SHELL: "0" }, { OMP_SHELL_PRIVATE_ZSH: `${process.execPath}.other` }]) {
+					const other = await withEnv(override, () => run(probe, { sessionKey, useUserShell: true }));
+					expect(other.output).toBe(embedded);
+				}
+				expect(Bun.env.OMP_TEST_TOOL_KEY === host.OMP_TEST_TOOL_KEY).toBe(true);
+			} finally {
+				releaseShellSessions(sessionKey);
+			}
+		});
 	});
 
 	it("keeps tracing and restores a run whose values are not UTF-8", async () => {

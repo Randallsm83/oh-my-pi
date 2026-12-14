@@ -1104,6 +1104,14 @@ fn run_pty_sync(
 	// caller-supplied value still wins.
 	let mut env = env::Env::inherited();
 	env.remove(&omp_shell::shell::GIT_REPO_LOCATION_ENV_VARS);
+	// A daemon can outlive the launching environment. Honor both its
+	// policy and the client's before applying explicit per-run exports.
+	let key = omp_shell::shell::SHELL_PRIVATE_ENV;
+	let inherited = std::env::var(key).ok();
+	let requested = config.env.as_ref().and_then(|vars| vars.get(key));
+	for names in [inherited.as_ref(), requested].into_iter().flatten() {
+		env.remove(&names.split_ascii_whitespace().collect::<Vec<_>>());
+	}
 	for (key, value) in config.env.iter().flatten() {
 		env.set(key, value);
 	}

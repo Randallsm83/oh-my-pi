@@ -233,6 +233,7 @@ describe("executeBash", () => {
 		const sessionKey = crypto.randomUUID();
 		const host = {
 			OMP_AGENT_SHELL: "1",
+			ZDOTDIR: tempDir,
 			OMP_SHELL_PRIVATE_ENV: `${Bun.env.OMP_SHELL_PRIVATE_ENV ?? ""} OMP_TEST_TOOL_KEY OMP_TEST_HOST_KEY`,
 			OMP_SHELL_PRIVATE_ZSH: process.execPath,
 			OMP_SHELL_ZSH_ENV: "OMP_TEST_TOOL_KEY OMP_TEST_UNLISTED",
@@ -258,6 +259,17 @@ describe("executeBash", () => {
 				const external = await run(probe, { sessionKey, useUserShell: true, onTrace: () => {} });
 				expect(external).toMatchObject({ exitCode: 0, output: "true/false/session/kept/false" });
 				expect(JSON.stringify(external.trace)).not.toContain(host.OMP_TEST_TOOL_KEY);
+				const redirected = await run(probe, {
+					sessionKey,
+					useUserShell: true,
+					env: { ZDOTDIR: path.join(tempDir, "other") },
+				});
+				expect(redirected.output).toBe(embedded);
+				const explicit = await run(`printf %s "$OMP_TEST_HOST_KEY"`, {
+					sessionKey,
+					env: { OMP_TEST_HOST_KEY: "project" },
+				});
+				expect(explicit.output).toBe("project");
 				const background = await run(`${direct} & wait $!`, { sessionKey });
 				expect(background).toMatchObject({ exitCode: 0, output: embedded });
 				const readSeed = `const entries = (await Bun.stdin.text()).split("\\0");
@@ -609,6 +621,32 @@ describe("executeBash", () => {
 	// zsh reads rc files from $ZDOTDIR (terminal integrations export their own); macOS
 	// /etc/zshrc_Apple_Terminal appends "Saving session..." unless SHELL_SESSIONS_DISABLE=1.
 	const zshEnv = (dir: string) => ({ HOME: dir, ZDOTDIR: dir, SHELL_SESSIONS_DISABLE: "1" });
+
+	it.skipIf(!pty || !zshPath)("grants private shell variables only to the checked zsh startup directory", async () => {
+		const other = path.join(tempDir, "other");
+		fs.mkdirSync(other);
+		for (const dir of [tempDir, other]) fs.writeFileSync(path.join(dir, ".zshrc"), "");
+		fs.writeFileSync(path.join(tempDir, ".zshenv"), "typeset -g +x OMP_TEST_TOOL_KEY\n");
+		const host = {
+			...zshEnv(tempDir),
+			OMP_AGENT_SHELL: "1",
+			OMP_SHELL_PRIVATE_ENV: "OMP_TEST_TOOL_KEY",
+			OMP_SHELL_PRIVATE_ZSH: zshPath!,
+			OMP_SHELL_ZSH_ENV: "OMP_TEST_TOOL_KEY",
+			OMP_TEST_TOOL_KEY: "fixture",
+		};
+		await withEnv(host, async () => {
+			pinShell(zshPath!, zshEnv(tempDir));
+			const options = { useUserShell: true, pty: { cols: 80, rows: 24, onChunk: () => {} } };
+			const probe = `printf 'local=%s/' "\${OMP_TEST_TOOL_KEY+yes}"; /bin/sh -c 'printf "child=%s" "\${OMP_TEST_TOOL_KEY+yes}"'`;
+			const managed = await run(probe, options);
+			expect(managed.output).toContain("local=yes/child=");
+			expect(managed.output).not.toContain("child=yes");
+			const redirected = await run(probe, { ...options, env: { ZDOTDIR: other } });
+			expect(redirected.output).toContain("local=/child=");
+			expect(redirected.output).not.toContain("child=yes");
+		});
+	});
 
 	it.skipIf(!unix || !zshPath)("loads zshrc aliases for user-shell shortcut commands", async () => {
 		fs.writeFileSync(path.join(tempDir, ".zshrc"), "alias pi_shell_alias='printf zsh-alias-ok\\\\n'\n");

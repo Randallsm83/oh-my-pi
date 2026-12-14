@@ -175,6 +175,68 @@ describe("ReviewCommand", () => {
 		return { result, selects, notices, editors, menu };
 	}
 
+	it("keeps quick review static, including literal flags in focus text", async () => {
+		mockPrDiff(fileDiff("billing.ts", "charge(total);", "charge(total * 2);"));
+		const result = await command(tmpDir).execute(["--quick", "acme/app#8", "--", "--verify", "CLI"], HEADLESS);
+		expect(result).toContain("Quick review: 1 initial reviewer");
+		expect(result).toContain("### Additional Instructions\n\n--verify CLI");
+		expect(result).toContain("Static only");
+		expect(result).not.toContain("Run targeted regression tests");
+		expect(result).toContain("independent reviewer");
+		expect(result).toContain("chat only");
+	});
+
+	it("rejects conflicting depths before fetching a patch or opening a picker", async () => {
+		const fetch = mockPrDiff();
+		const args = ["--deep", "acme/app#8", "--quick"];
+		const { result, notices, selects } = await review(args);
+		expect(result).toBeUndefined();
+		expect(notices).toEqual([{ type: "error", message: "Choose either --quick or --deep, not both." }]);
+		expect(selects).toEqual([]);
+		expect(await command(tmpDir).execute(args, HEADLESS)).toBe(notices[0]!.message);
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it("uses the same plan for menu, custom, and headless targets without executing their code", async () => {
+		mockJj();
+		const args = ["--deep", "--verify"];
+		const local = await review(args, { selectResults: [UNCOMMITTED] });
+		expect(local.menu).toContain("5. Custom review instructions");
+		expect(local.result).toContain("src/workspace.ts");
+		const custom = await review(args, { editorValue: "Review the retry path" });
+		expect(custom.result).toContain("Review the retry path");
+		const recent = await command(tmpDir).execute([...args, "retry"], HEADLESS);
+		expect(recent).toContain("Focus: retry");
+		for (const result of [local.result, custom.result, recent]) {
+			expect(result).toContain("Deep review: 4 initial reviewers");
+			expect(result).toContain("Run targeted regression tests");
+			expect(result).toContain("main session only");
+			expect(result).not.toContain("Static only");
+		}
+	});
+
+	it("keeps a cited URL after the literal delimiter out of target resolution", async () => {
+		const fetch = mockPrDiff();
+		const result = await command(tmpDir).execute(["check", "--", "pr://acme/app/7", "--verify"], HEADLESS);
+		expect(result).toContain("Focus: check pr://acme/app/7 --verify");
+		expect(result).toContain("Static only");
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it("does not interpret prose mentioning --verify or a custom instruction as consent to run tests", async () => {
+		const focus = "Check --verify handling";
+		spyOn(vcs, "require").mockReturnValue({
+			uncommittedDiff: async () => "",
+			kind: () => "git",
+		} as unknown as VcsRepo);
+		const custom = await review(["--deep"], { editorValue: focus });
+		expect(custom.result).toContain("Deep review: 4 initial reviewers");
+		for (const result of [custom.result, await command(tmpDir).execute(focus.split(" "), HEADLESS)]) {
+			expect(result).toContain(focus);
+			expect(result).toContain("Static only");
+		}
+	});
+
 	it("uses prompt-style input for custom review instructions and skips blank ones", async () => {
 		const { result, editors } = await review([], { editorValue: "Check authentication boundaries" });
 		expect(editors).toEqual([
@@ -516,6 +578,80 @@ describe("ReviewCommand", () => {
 	});
 
 	describe("GitLab merge requests", () => {
+		const baseSha = "a".repeat(40);
+		const headSha = "b".repeat(40);
+		const project = "gitlab.com/acme/app";
+		const mr = `mr://${project}/7`;
+		const pin = `?base=${baseSha}&head=${headSha}`;
+
+		it("pins MR evidence and keeps ticket text separate from verification permission", async () => {
+			const repoDir = path.join(tmpDir, "mr-checkout");
+			await fs.mkdir(repoDir, { recursive: true });
+			spyOn(glab, "resolveDefaultGitlabProjectMemoized").mockResolvedValue(project);
+			const diff = Array.from({ length: 21 }, (_, i) => fileDiff(`src/${i}.ts`)).join("");
+			const fetch = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue({
+				...lookup(diff, true),
+				review: { baseSha, headSha, title: "TASK-42", description: "Acceptance: keep --verify literal" },
+			});
+			const result = await command(tmpDir).execute(["./mr-checkout", "--deep", "!7", "look", "here"], HEADLESS);
+			expect(fetch).toHaveBeenCalledWith({ cwd: repoDir, project, iid: 7 });
+			expect(result).toContain(`${mr}/diff/21${pin}`);
+			expect(result).toContain(`${mr}/diff/all${pin}`);
+			expect(result).toContain(`repo: "${project}"`);
+			expect(result).toContain(`ref: "${headSha}"`);
+			expect(result).toContain(`ref: "${baseSha}"`);
+			expect(result).toContain("file_read");
+			expect(result).toContain("TASK-42");
+			expect(result).toContain("Acceptance: keep --verify literal");
+			expect(result).toContain("Static only");
+			expect(result).toContain("### Additional Instructions\n\nlook here");
+		});
+
+		it("rejects malformed MR pins without offering or verifying a local change", async () => {
+			for (const url of [`${mr}/diff?head=${headSha}`, `${mr}/diff/1?base=bad&head=${headSha}`, `${mr}${pin}`]) {
+				const args = ["--verify", url];
+				const { notices, selects } = await review(args);
+				expect(selects).toEqual([]);
+				expect(notices[0]?.type).toBe("error");
+				const result = await command(tmpDir).execute(args, HEADLESS);
+				expect(result).toMatch(/^Invalid mr:\/\/ target/);
+				expect(result).not.toContain("Run targeted regression tests");
+			}
+		});
+
+		it("never substitutes a new or unknown MR head for an explicitly pinned one", async () => {
+			const fetch = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(SAMPLE_PR_DIFF));
+			const args = [`${mr}/diff/1${pin}`];
+			const error = `Failed to fetch MR diff for ${project}!7: Requested MR revision is unavailable or has changed.`;
+			expect(await command(tmpDir).execute(args, HEADLESS)).toBe(error);
+			fetch.mockResolvedValue({ ...lookup(SAMPLE_PR_DIFF), review: { baseSha: "c".repeat(40), headSha } });
+			expect(await command(tmpDir).execute(args, HEADLESS)).toBe(error);
+			fetch.mockResolvedValue({ ...lookup(SAMPLE_PR_DIFF), review: { baseSha, headSha: "c".repeat(40) } });
+			expect(await command(tmpDir).execute(args, HEADLESS)).toBe(error);
+			fetch.mockResolvedValue({ ...lookup(SAMPLE_PR_DIFF), review: { baseSha, headSha } });
+			expect(await command(tmpDir).execute(args, HEADLESS)).toContain(args[0]!);
+		});
+
+		it("limits unverifiable MRs to the fetched diff even when verification was requested", async () => {
+			spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(SAMPLE_PR_DIFF));
+			const result = await command(tmpDir).execute([mr, "--verify"], HEADLESS);
+			expect(result).toContain("MR revision unavailable");
+			expect(result).toContain("NEVER read local workspace files");
+			expect(result).not.toContain("Run targeted regression tests");
+			expect(result).not.toContain("file_read");
+		});
+
+		it("directs verification at the pinned MR, not the session checkout", async () => {
+			spyOn(glab, "resolveDefaultGitlabProjectMemoized").mockResolvedValue(project);
+			spyOn(glab, "getOrFetchMrDiff").mockResolvedValue({ ...lookup(SAMPLE_PR_DIFF), review: { baseSha, headSha } });
+			const result = await command(tmpDir).execute(["!7", "--quick", "--verify"], HEADLESS);
+			expect(result).toContain("Quick review: 1 initial reviewer");
+			expect(result).toContain("Run targeted regression tests");
+			expect(result).toContain("isolated");
+			expect(result).toContain(`ref: "${headSha}"`);
+			expect(result).not.toContain("### Additional Instructions");
+		});
+
 		it("reviews explicit MR URLs, including nested groups and self-managed hosts, and skips project-less ones", async () => {
 			const diffSpy = spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(SAMPLE_PR_DIFF));
 			const ghSpy = spyOn(gh, "getOrFetchPrDiff");
@@ -598,13 +734,14 @@ describe("ReviewCommand", () => {
 			expect(listSpy).not.toHaveBeenCalled();
 		});
 
-		it("links large MR files to mr:// diff slices", async () => {
+		it("reports preview-only coverage instead of reading a moving MR when its revision is unknown", async () => {
 			const diff = Array.from({ length: 21 }, (_, index) => fileDiff(`src/file-${index + 1}.ts`)).join("\n");
 			spyOn(glab, "getOrFetchMrDiff").mockResolvedValue(lookup(diff, true));
 			const result = await command(tmpDir).execute(["https://gitlab.com/acme/app/-/merge_requests/5"], HEADLESS);
-			expect(result).toContain("`mr://gitlab.com/acme/app/5/diff/1`");
-			expect(result).toContain("`mr://gitlab.com/acme/app/5/diff/21`");
-			expect(result).toContain("mr://gitlab.com/acme/app/5/diff/all");
+			expect(result).toContain("### Diff Previews");
+			expect(result).toContain("report incomplete coverage");
+			expect(result).not.toContain("mr://gitlab.com/acme/app/5/diff");
+			expect(result).not.toContain("git show");
 		});
 	});
 

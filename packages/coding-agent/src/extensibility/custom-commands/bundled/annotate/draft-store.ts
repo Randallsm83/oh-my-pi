@@ -6,12 +6,12 @@ import { isEnoent, logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { ANNOTATION_DRAFTS_DIR } from "../../../../session/artifacts-dir-entries";
 import type { ReadonlySessionManager } from "../../../../session/session-manager";
 import { writeFileAtomically } from "../../../../utils/atomic-file";
-import { parseReviewDiffSnapshot } from "../review/diff";
+import { parseReviewDiffSnapshot, type ReviewDepth } from "../review/diff";
 import type { ResolvedReviewTarget } from "../review/target";
 
 export type AnnotationDraftSource =
 	| { kind: "text"; source: TextReviewSource }
-	| { kind: "diff"; target: ResolvedReviewTarget; focus?: string };
+	| { kind: "diff"; target: ResolvedReviewTarget; focus?: string; depth?: ReviewDepth };
 
 /** An `/annotate` session's notes, saved when its overlay closes without sending them for review. */
 export interface AnnotationDraft {

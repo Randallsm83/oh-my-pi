@@ -18,7 +18,7 @@ jobs:
    check:
       if: github.repository == 'Randallsm83/oh-my-pi' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
       runs-on: ubuntu-24.04
-      timeout-minutes: 15
+      timeout-minutes: 90
       steps:
          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
            with:
@@ -26,17 +26,28 @@ jobs:
          - uses: ./.github/actions/bun-install
          - name: Lint, format and type-check TypeScript
            run: bun run ci:check:full
-         - name: Verify release baseline and install matching Linux addon
+         - name: Collect fork tests and build or install the Linux addon
            shell: bash
            run: |
               version=$(node -p "require('./packages/natives/package.json').version")
               git fetch --no-tags --depth=1 https://github.com/can1357/oh-my-pi.git "refs/tags/v$version"
-              # A published addon cannot test fork changes to its Rust sources.
-              git diff --exit-code --stat FETCH_HEAD HEAD -- crates .cargo Cargo.toml Cargo.lock rust-toolchain.toml \
-                packages/natives scripts/{bazel-natives,host-detect,stamp-native-version}.ts
               git diff --name-only -z --diff-filter=d FETCH_HEAD HEAD -- 'packages/*/test/*.test.ts' 'packages/*/test/*.test.tsx' > "$RUNNER_TEMP/fork-tests"
-              archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP" "@oh-my-pi/pi-natives-linux-x64@$version")
-              tar -xzf "$RUNNER_TEMP/$archive" -C packages/natives/native --strip-components=1 package/pi_natives.linux-x64.node
+              addon=packages/natives/native/pi_natives.linux-x64.node
+              if git diff --exit-code --stat FETCH_HEAD HEAD -- crates .cargo Cargo.toml Cargo.lock rust-toolchain.toml \
+                packages/natives scripts/{bazel-natives,host-detect,stamp-native-version}.ts; then
+                archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP" "@oh-my-pi/pi-natives-linux-x64@$version")
+                tar -xzf "$RUNNER_TEMP/$archive" -C packages/natives/native --strip-components=1 package/pi_natives.linux-x64.node
+              else
+                status=$?
+                (( status == 1 )) || exit "$status"
+                sudo apt-get update -qq
+                sudo apt-get install -y --no-install-recommends \
+                  pkg-config libssl-dev clang libclang-dev cmake make ninja-build zsh
+                rustup show
+                rm -f "$addon"
+                OMP_NATIVE_BUILD_BACKEND=cargo OMP_NATIVE_CARGO_PROFILE=ci bun run build:native
+              fi
+              test -s "$addon"
          - name: Ensure zsh tests run
            run: |
               if ! command -v zsh; then

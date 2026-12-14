@@ -317,7 +317,7 @@ The smoke run also executes in `ci:test:smoke` and `scripts/install-tests/run-ci
 - **Live-provider E2E** runs only with `E2E=1` (`packages/ai/test/oauth.ts` `e2eApiKey`). Local-server suites skip themselves when the server is absent.
 - **Platform:** more than 100 files `skipIf(process.platform === "win32")`. CI runs TS tests on Linux only.
 - **Fork CI** (`.github/workflows/fork-ci.yml`) runs on Ubuntu for pushes and PRs targeting `main` and manual runs on `main`. The inherited workflows, including `ci.yml`, are disabled on the fork.
-  - `ci:check:full` runs `check:ts`. The job compares native inputs against the upstream tag matching `packages/natives/package.json`. A difference fails the job rather than testing changed native code with a published addon.
+  - `ci:check:full` runs `check:ts`. The job uses the published Linux addon only when native inputs match the upstream tag for `packages/natives/package.json`. Otherwise it builds the checkout with Cargo’s `ci` profile.
   - The same tag, not the PR base, determines which package `.test.ts` and `.test.tsx` files changed. Each non-deleted file, including changes under `packages/stats/test`, runs in its own Bun process. An empty selection, a failed command or a file with no passing tests fails the job.
 - **What earns a test.** Every test defends one externally observable contract and names the failure a consumer would see. Good targets:
   - computed transformations

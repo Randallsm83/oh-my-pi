@@ -220,7 +220,9 @@ Other agents shell out to rg, grep, find, and bash. On many machines those binar
 
 ### 10 · Code review with priorities and a verdict
 
-Get a clear verdict on whether the change ships, with every issue ranked P0 through P3 and scored for confidence. [/review](docs/slash-command-internals.md#15-bundled-command-note-review) spawns dedicated reviewer subagents that sweep branches, single commits, or uncommitted work in parallel. You tackle what blocks release first; nothing important hides in a wall of prose.
+[/review](docs/slash-command-internals.md#15-bundled-command-note-review) gives you a verdict in chat and ranks confirmed findings from P0 to P3. Choose a branch comparison, a commit, uncommitted changes, a GitHub PR, or a GitLab MR.
+
+This fork adjusts review depth to the size and risk of the change. Use `/review --quick` for one initial reviewer or `/review --deep` for separate checks of correctness, regressions, tests, and architecture. Reviews are static by default. Add `--verify` to request targeted tests in a trusted, isolated environment that matches the change.
 
 Want to steer the review yourself? `/annotate code-review` opens the diff so you can pin notes to lines before the reviewers run. `/annotate` also takes the latest reply, a session message, a file, or quoted text and pastes your notes into the prompt. See [`/annotate`](docs/slash-command-internals.md#12-bundled-command-note-annotate).
 

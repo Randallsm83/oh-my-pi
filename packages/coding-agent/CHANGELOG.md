@@ -7,7 +7,7 @@
 - `/review` now assigns reviewers by risk, checks linked requirements, and challenges major findings. Use `--quick` or `--deep` to set depth and `--verify` to request targeted tests. GitLab reviews use the MR's exact revision for dependency context when available.
 - Added `bash.userShell` to run model-issued shell commands with the configured user shell, aliases, and functions.
 - Added `bash.color` to preserve command colors in shell output.
-- Added `OMP_SHELL_PRIVATE_ENV` to keep selected host variables out of shell commands and services. A launcher can grant a subset to its managed zsh bootstrap with `OMP_SHELL_PRIVATE_ZSH` and `OMP_SHELL_ZSH_ENV`.
+- Added `OMP_SHELL_PRIVATE_ENV` to keep selected host variables out of shell commands and services. A launcher can grant a subset to its managed zsh bootstrap with `OMP_SHELL_PRIVATE_ZSH`, `ZDOTDIR` and `OMP_SHELL_ZSH_ENV`. Explicit project values still take precedence.
 - Added `excludePathPrefixes` to path-scoped arrays, including `skills.ignoredSkills` and `ttsr.disabledRules`, so skill and rule exclusions follow working-directory changes without launcher-specific configuration.
   Existing sessions must be relaunched into the rebuilt binary before reading the new scoped skill/rule arrays; older in-process workers do not support these settings.
 

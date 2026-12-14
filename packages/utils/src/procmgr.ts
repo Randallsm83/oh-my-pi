@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
 import { getDotenvProjectDir } from "./dotenv-pin";
-import { $env, filterChildShellEnv } from "./env";
+import { $env, filterChildShellEnv, isValidEnvName } from "./env";
 import { isExecutable } from "./executable";
 import { $which, $whichAll } from "./which";
 
@@ -30,11 +30,41 @@ let cachedCustomShellConfig: ShellConfig | null = null;
 let capturedChildShellEnv: Record<string, string> | undefined;
 
 /**
+ * Remove launcher-private names from a child environment, never from the host.
+ * Only the launcher's managed shell gets its bootstrap subset, as per-run
+ * overrides rather than cached session state or command-line assignments.
+ */
+export function scopeShellEnv(env: Record<string, string>, externalShell?: string): void {
+	const policy = Bun.env.OMP_SHELL_PRIVATE_ENV;
+	if (!policy) return;
+	const windows = process.platform === "win32";
+	const names = policy.split(/\s+/).filter(isValidEnvName);
+	const excluded = new Set(windows ? names.map(name => name.toUpperCase()) : names);
+	for (const key in env) {
+		if (excluded.has(windows ? key.toUpperCase() : key)) delete env[key];
+	}
+
+	const managed = Bun.env.OMP_SHELL_PRIVATE_ZSH;
+	const subset = Bun.env.OMP_SHELL_ZSH_ENV;
+	if (!externalShell || !managed || !path.isAbsolute(managed) || !subset || Bun.env.OMP_AGENT_SHELL !== "1") return;
+	const matches = windows
+		? externalShell.replaceAll("\\", "/").toLowerCase() === managed.replaceAll("\\", "/").toLowerCase()
+		: externalShell === managed;
+	if (!matches) return;
+	env.OMP_AGENT_SHELL = "1";
+	for (const name of subset.split(/\s+/)) {
+		if (!isValidEnvName(name) || !excluded.has(windows ? name.toUpperCase() : name)) continue;
+		const value = Bun.env[name];
+		if (value !== undefined) env[name] = value;
+	}
+}
+
+/**
  * Build the spawn environment (cached).
  */
 function buildSpawnEnv(shell: string): Record<string, string> {
 	const noCI = $env.PI_BASH_NO_CI || $env.CLAUDE_BASH_NO_CI;
-	return {
+	const env = {
 		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getDotenvProjectDir())),
 		SHELL: shell,
 		GIT_EDITOR: "true",
@@ -43,6 +73,8 @@ function buildSpawnEnv(shell: string): Record<string, string> {
 		CLAUDECODE: "1",
 		...(noCI ? {} : { CI: "true" }),
 	} as Record<string, string>;
+	scopeShellEnv(env);
+	return env;
 }
 
 /**

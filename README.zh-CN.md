@@ -217,7 +217,9 @@ _[观看录屏 ↗](https://cdn.stencil.so/omp/clips/web.mp4)_
 
 ### 10 · 带优先级和结论的代码评审
 
-明确告诉你这次改动能否发布，每个问题按 P0 到 P3 排序并给出置信度评分。[/review](docs/slash-command-internals.md#15-bundled-command-note-review) 会派生专门的评审子智能体，并行审查分支、单个提交或未提交的修改。你先处理阻碍发布的问题；重要内容不会淹没在大段文字里。
+[/review](docs/slash-command-internals.md#15-bundled-command-note-review) 会在对话中给出评审结论，并按 P0 到 P3 对已确认的问题分级。你可以比较分支，也可以评审单个提交、未提交的修改、GitHub PR 或 GitLab MR。
+
+本派生版会根据改动规模和风险自动调整评审深度。`/review --quick` 先由一名评审者检查，`/review --deep` 则分别检查正确性、回归风险、测试和架构。默认只做静态评审。加上 `--verify` 可请求在与待评审改动一致的可信隔离环境中运行针对性测试。
 
 想自己主导评审？`/annotate code-review` 会打开 diff，让你在评审者运行前把批注钉在具体行上。`/annotate` 还可以针对最新回复、某条会话消息、某个文件或引用文本，把你的批注粘贴进提示词。参见 [`/annotate`](docs/slash-command-internals.md#12-bundled-command-note-annotate)。
 

@@ -2,7 +2,7 @@ import type { CustomCommandAPI, CustomCommandContext } from "../../../../extensi
 import { parseCommandArgs } from "../../../../utils/command-args";
 import type { AutocompleteItem } from "../../../../autocomplete/autocomplete";
 import { CombinedAutocompleteProvider } from "../../../../autocomplete/autocomplete";
-import type { CodeReviewOverlayResult, TextReviewSource } from "./annotation-types";
+import type { TextReviewSource } from "./annotation-types";
 import {
 	liveCommandCwd,
 	resolvePrReviewTarget,
@@ -12,7 +12,7 @@ import {
 	selectReviewChoice,
 	type ReviewPrRef,
 } from "../review";
-import { buildCodeReviewFeedback } from "../review/prompt";
+import { buildCodeReviewFeedback, type ReviewOptions } from "../review/prompt";
 import {
 	getReviewTargetIssue,
 	type LocalReviewKind,
@@ -43,12 +43,7 @@ interface CodeReviewDependencies {
 		ctx: CustomCommandContext,
 		ref: ReviewPrRef,
 	): Promise<ResolvedReviewTarget | undefined>;
-	showCodeReviewOverlay(
-		ctx: CustomCommandContext,
-		target: ResolvedReviewTarget,
-		focus?: string,
-		resumed?: AnnotationDraft,
-	): Promise<CodeReviewOverlayResult | undefined>;
+	showCodeReviewOverlay: typeof showCodeReviewOverlay;
 }
 
 interface TextAnnotationDependencies {
@@ -180,6 +175,7 @@ async function finishCodeReview(
 	target: ResolvedReviewTarget,
 	focus: string | undefined,
 	showOverlay: CodeReviewDependencies["showCodeReviewOverlay"],
+	options: ReviewOptions,
 	resumed?: AnnotationDraft,
 ): Promise<string | undefined> {
 	const issue = getReviewTargetIssue(target);
@@ -187,10 +183,10 @@ async function finishCodeReview(
 		ctx.ui.notify(issue, "warning");
 		return undefined;
 	}
-	const result = await showOverlay(ctx, target, focus, resumed);
+	const result = await showOverlay(ctx, target, { focus, depth: options.depth, resumed });
 	if (!result) return undefined;
 	const review = result.action === "review";
-	const feedback = buildCodeReviewFeedback(target, result.annotations, review, focus);
+	const feedback = buildCodeReviewFeedback(target, result.annotations, review, focus, options);
 	if (review) return feedback;
 	if (feedback) ctx.ui.pasteToEditor(feedback);
 	return undefined;
@@ -223,11 +219,13 @@ export async function runCodeReviewCommand(
 	const { choice, cwd } = selection;
 	if (choice.kind === "pr") {
 		const target = await resolved.resolvePrReviewTarget(cwd, ctx, choice.ref);
-		return target ? finishCodeReview(ctx, target, focus, resolved.showCodeReviewOverlay) : undefined;
+		return target ? finishCodeReview(ctx, target, focus, resolved.showCodeReviewOverlay, request) : undefined;
 	}
 	const target = await resolved.resolveLocalReviewTarget(choice.kind, cwd, ctx.ui);
 	const repository = reviewRepository(cwd, sessionCwd);
-	return target ? finishCodeReview(ctx, { ...target, repository }, focus, resolved.showCodeReviewOverlay) : undefined;
+	return target
+		? finishCodeReview(ctx, { ...target, repository }, focus, resolved.showCodeReviewOverlay, request)
+		: undefined;
 }
 
 /** Run `/annotate` text sources; all resulting feedback is pasted, never submitted. */
@@ -298,9 +296,9 @@ export async function runAnnotateCommand(
 				resumed = drafts[labels.indexOf((await ctx.ui.select("Resume an annotation draft", labels)) ?? "")];
 				if (!resumed) return undefined;
 				if (resumed.source.kind === "diff") {
-					const { target, focus } = resumed.source;
+					const { target, focus, depth = "auto" } = resumed.source;
 					const { showCodeReviewOverlay: show } = { ...defaultCodeReviewDependencies, ...dependencies };
-					return finishCodeReview(ctx, target, focus, show, resumed);
+					return finishCodeReview(ctx, target, focus, show, { depth, verify: false }, resumed);
 				}
 				source = resumed.source.source;
 				break;

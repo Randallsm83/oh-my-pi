@@ -2,11 +2,16 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import annotationsTemplate from "./prompts/annotations.md" with { type: "text" };
 import reviewRequestTemplate from "../../../../prompts/review-request.md" with { type: "text" };
 import type { CodeReviewAnnotation } from "../annotate/annotation-types";
-import { getRecommendedReviewAgentCount, getReviewDiffPreview, type ReviewDiffSnapshot } from "./diff";
+import { getReviewDiffPreview, planReview, type ReviewDepth, type ReviewDiffSnapshot } from "./diff";
 import type { ResolvedReviewTarget } from "./target";
 
 const LARGE_DIFF_CHARACTER_LIMIT = 50_000;
 const LARGE_DIFF_FILE_LIMIT = 20;
+
+export interface ReviewOptions {
+	depth: ReviewDepth;
+	verify: boolean;
+}
 
 export interface FormatCodeReviewAnnotationsOptions {
 	forReviewer: boolean;
@@ -93,12 +98,13 @@ export function buildCodeReviewFeedback(
 	annotations: readonly CodeReviewAnnotation[],
 	review: boolean,
 	focus: string | undefined,
+	options?: ReviewOptions,
 ): string | undefined {
 	const formatted = formatCodeReviewAnnotations(annotations, {
 		forReviewer: review,
 		supplementalInstructions: focus,
 	});
-	return review ? buildReviewPrompt(target, formatted) : formatted;
+	return review ? buildReviewPrompt(target, formatted, options) : formatted;
 }
 
 function exceedsInlineDiffLimit(target: ResolvedReviewTarget): boolean {
@@ -114,33 +120,60 @@ export function assertReviewablePatchSize(target: ResolvedReviewTarget): void {
 	}
 }
 
-/** Renders a review request from one frozen target snapshot. */
-export function buildReviewPrompt(target: ResolvedReviewTarget, additionalInstructions?: string): string {
-	assertReviewablePatchSize(target);
+/** Every entry point shares the same review policy, even without a preselected diff. */
+export function buildReviewPrompt(
+	source: ResolvedReviewTarget | { kind: "headless" | "custom"; repository?: string },
+	additionalInstructions?: string,
+	{ depth, verify }: ReviewOptions = { depth: "auto", verify: false },
+): string {
+	const target = "snapshot" in source ? source : undefined;
+	if (target) assertReviewablePatchSize(target);
+	const { assignments, reasons } = planReview(target?.snapshot, depth);
+	const common = {
+		repository: source.repository,
+		depth: depth === "auto" ? "Automatic" : depth === "quick" ? "Quick" : "Deep",
+		agentCount: assignments.length,
+		assignments,
+		reasons: reasons.join("; "),
+		verify,
+		additionalInstructions: additionalInstructions?.trim(),
+	};
+	if (!target) {
+		const headless = source.kind === "headless";
+		return prompt.render(reviewRequestTemplate, {
+			...common,
+			headless,
+			mode: headless ? "Headless review of recent code changes" : "Custom review instructions",
+		});
+	}
 	const skipDiff = exceedsInlineDiffLimit(target);
 	const linesPerFile = skipDiff ? Math.max(5, Math.floor(100 / target.snapshot.files.length)) : 0;
+	const mr = target.mr;
+	const unpinnedMr = target.prDiffUrl?.startsWith("mr://") && !mr;
+	const prDiffUrl = unpinnedMr ? undefined : target.prDiffUrl;
 	const prDiffQuery = target.prDiffQuery ?? "";
-	const files = target.snapshot.files.map(file =>
-		renderReviewPromptFile(file, linesPerFile, target.prDiffUrl, prDiffQuery),
-	);
-	const agentCount = getRecommendedReviewAgentCount(target.snapshot);
+	const files = target.snapshot.files.map(file => renderReviewPromptFile(file, linesPerFile, prDiffUrl, prDiffQuery));
 	return prompt.render(reviewRequestTemplate, {
+		...common,
 		mode: target.mode,
-		repository: target.repository,
+		hasDiff: true,
 		files,
 		excluded: target.snapshot.excluded,
 		totalAdded: target.snapshot.totalAdded,
 		totalRemoved: target.snapshot.totalRemoved,
-		agentCount,
-		multiAgent: agentCount > 1,
+		changeUrl: target.prDiffUrl?.replace(/\/diff$/, ""),
+		unpinnedMr,
+		mrProject: mr?.project,
+		headSha: mr?.headSha,
+		baseSha: mr?.baseSha,
+		mrSummary: mr ? [mr.title, mr.description].filter(Boolean).join("\n").slice(0, 4000) : undefined,
 		skipDiff,
 		linesPerFile,
 		rawDiff: target.rawDiff.trim(),
 		diffInstruction: target.diffInstruction,
 		contextInstruction: target.contextInstruction,
 		suppliedPatch: target.kind === "patch",
-		prDiffUrl: target.prDiffUrl,
+		prDiffUrl,
 		prDiffQuery,
-		additionalInstructions: additionalInstructions?.trim(),
 	});
 }

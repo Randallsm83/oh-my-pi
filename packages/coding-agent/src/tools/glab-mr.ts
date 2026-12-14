@@ -120,18 +120,30 @@ async function fetchMrDiffFresh({
 	return { rendered: text, sourceUrl: undefined, payload: { unified: "", files: payload.files } };
 }
 
-async function fetchMrDiffRevision({ cwd, project, iid, signal }: MrDiffLookupOptions): Promise<string | undefined> {
-	const [host, ...projectPath] = project.split("/");
-	if (!host || projectPath.length < 2) throw new ToolError(`Invalid GitLab project reference '${project}'.`);
-	const mr = await gitlab.json<Pick<GlMrApi, "sha" | "diff_refs">>(
-		cwd,
-		["api", "--hostname", host, `projects/${encodeURIComponent(projectPath.join("/"))}/merge_requests/${iid}`],
-		signal,
-	);
-	const refs = mr.diff_refs;
-	if (!refs?.base_sha || !refs.head_sha) return undefined;
-	if (mr.sha && mr.sha !== refs.head_sha) throw new ToolError("GitLab MR diff is still being prepared; try again.");
-	return JSON.stringify([refs.base_sha, refs.head_sha, refs.start_sha ?? null]);
+export interface MrDiffRevision {
+	baseSha: string;
+	headSha: string;
+}
+
+export interface MrReviewContext extends MrDiffRevision {
+	title?: string;
+	description?: string;
+}
+
+const FULL_SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+/** Both GitLab diff refs and URL pins must name full object IDs, never prefixes or branch names. */
+export function parseMrDiffRevision(baseSha: unknown, headSha: unknown): MrDiffRevision | undefined {
+	if (
+		typeof baseSha !== "string" ||
+		typeof headSha !== "string" ||
+		baseSha.length !== headSha.length ||
+		!FULL_SHA.test(baseSha) ||
+		!FULL_SHA.test(headSha)
+	) {
+		return undefined;
+	}
+	return { baseSha: baseSha.toLowerCase(), headSha: headSha.toLowerCase() };
 }
 
 export interface MrDiffLookupOptions {
@@ -143,23 +155,62 @@ export interface MrDiffLookupOptions {
 	settings?: Settings;
 	/** `null` bypasses the cache; `undefined` derives the key from glab credentials. */
 	cacheAuthKey?: string | null;
+	/** Unpinned mr:// reads can skip revision probes when caching is disabled. */
+	includeReview?: boolean;
 }
 
 /** Cache-aware MR diff fetcher; one `mr-diff` cache row backs every variant of `mr://…/diff`. */
-export async function getOrFetchMrDiff(options: MrDiffLookupOptions): Promise<ViewLookupResult<PrDiffPayload>> {
-	const host = options.project.split("/")[0]!;
-	await assertGitlabHostTrustedForEnvToken(host, options.cwd, options.signal);
+export async function getOrFetchMrDiff(
+	options: MrDiffLookupOptions,
+): Promise<ViewLookupResult<PrDiffPayload> & { review?: MrReviewContext }> {
+	const { cwd, project, iid, signal, includeReview = true } = options;
+	const [host, ...projectPath] = project.split("/");
+	if (!host || projectPath.length < 2) throw new ToolError(`Invalid GitLab project reference '${project}'.`);
+	await assertGitlabHostTrustedForEnvToken(host, cwd, signal);
 	const authKey =
 		options.cacheAuthKey === undefined ? (resolveGitlabCacheAuthKey(host) ?? null) : options.cacheAuthKey;
+	const endpoint = `projects/${encodeURIComponent(projectPath.join("/"))}/merge_requests/${iid}`;
+	let review: MrReviewContext | undefined;
+	let probed = false;
+	const fetchRevision = async () => {
+		probed = true;
+		// A failed second probe must also revoke the first probe's metadata.
+		review = undefined;
+		let mr: GlMrApi;
+		try {
+			mr = await gitlab.json<GlMrApi>(cwd, ["api", "--hostname", host, endpoint], signal);
+		} catch (err) {
+			if (err instanceof ToolAbortError) throw err;
+			logger.debug("glab: MR revision unavailable; using live diff only", { project, iid, err: String(err) });
+			return undefined;
+		}
+		const refs = mr?.diff_refs;
+		const revision = parseMrDiffRevision(refs?.base_sha, refs?.head_sha);
+		if (!revision || (mr.sha && mr.sha !== refs?.head_sha)) return undefined;
+		if (includeReview) review = { ...revision, title: mr.title, description: mr.description ?? undefined };
+		return JSON.stringify([revision.baseSha, revision.headSha, refs?.start_sha ?? null]);
+	};
 	const lookup = await getOrFetchView<PrDiffPayload>({
-		repo: options.project,
+		repo: project,
 		kind: "mr-diff",
-		number: options.iid,
+		number: iid,
 		includeComments: false,
 		settings: options.settings,
 		authKey,
-		fetchRevision: () => fetchMrDiffRevision(options),
-		fetchFresh: () => fetchMrDiffFresh(options),
+		fetchRevision,
+		fetchFresh: async () => {
+			// The cache brackets fresh patches itself, except when disabled (including no auth key).
+			if (probed || !includeReview) return fetchMrDiffFresh(options);
+			const before = await fetchRevision();
+			const fresh = await fetchMrDiffFresh(options);
+			if (before !== undefined) {
+				const after = await fetchRevision();
+				if (after !== undefined && after !== before) {
+					throw new ToolError("GitLab MR diff revision changed while fetching; try again.");
+				}
+			}
+			return fresh;
+		},
 	});
-	return { ...lookup, payload: { unified: lookup.rendered, files: lookup.payload.files } };
+	return { ...lookup, review, payload: { unified: lookup.rendered, files: lookup.payload.files } };
 }

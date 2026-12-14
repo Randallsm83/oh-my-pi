@@ -3,16 +3,14 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { replaceTabs, truncateToWidth } from "../../../../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../../../utils/render-utils";
-import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { findScopedSettings } from "../../../../config/settings";
 import type { CustomCommand, CustomCommandAPI } from "../../../../extensibility/custom-commands/types";
 import type { HookCommandContext } from "../../../../extensibility/hooks/types";
 import { searchSelect } from "../../../../extensibility/extensions/search-select";
 import { type ParsedPrUrl, parsePrUrl } from "../../../../internal-urls/issue-pr-protocol";
-import { parseMrUrl } from "../../../../internal-urls/mr-protocol";
+import { type ParsedMrDiffUrl, parseMrUrl } from "../../../../internal-urls/mr-protocol";
 import { parseInternalUrl } from "../../../../internal-urls/parse";
-import reviewCustomRequestTemplate from "../../../../prompts/review-custom-request.md" with { type: "text" };
-import reviewHeadlessRequestTemplate from "../../../../prompts/review-headless-request.md" with { type: "text" };
 import * as gh from "../../../../tools/gh";
 import { ghApiHostArgs, GITHUB_REPO_SEGMENT_PATTERN, parseRepoRef } from "../../../../tools/gh-common";
 import * as glab from "../../../../tools/glab-mr";
@@ -20,7 +18,7 @@ import { resolveToCwd } from "../../../../tools/path-utils";
 import { listDirectChildRepos } from "../../../../utils/active-repo-context";
 import { github } from "../../../../utils/github";
 import { gitlab } from "../../../../utils/gitlab";
-import { buildReviewPrompt } from "./prompt";
+import { buildReviewPrompt, type ReviewOptions } from "./prompt";
 import {
 	createResolvedReviewTarget,
 	getReviewTargetIssue,
@@ -32,8 +30,8 @@ import {
 	reviewRepository,
 } from "./target";
 
-/** `/review [<dir>] [<ref> | #N | !N] [instructions]` after resolution. */
-export interface ReviewRequest {
+/** Review target and options, separated from the operator's focus text. */
+export interface ReviewRequest extends ReviewOptions {
 	/** Leading `<dir>` when given, else the session cwd. */
 	cwd: string;
 	prRef: ReviewPrRef | undefined;
@@ -49,6 +47,7 @@ export interface ReviewPrRef {
 	number: number;
 	raw: string;
 	kind: "github-url" | "pr-url" | "github-ref" | "gitlab-url" | "mr-url";
+	revision?: ParsedMrDiffUrl["revision"];
 }
 
 /** A diff the reviewer can target: a detected PR/MR or one local diff kind. */
@@ -163,9 +162,18 @@ function parseGitlabMrUrl(text: string): ReviewPrRef | undefined {
 function parseMrSchemeRef(text: string): ReviewPrRef | undefined {
 	if (!text.startsWith("mr://")) return undefined;
 	try {
-		const parsed = parseMrUrl(parseInternalUrl(text));
+		const url = parseInternalUrl(text);
+		const parsed = parseMrUrl(url);
+		if (parsed.kind !== "diff" && (url.searchParams.has("base") || url.searchParams.has("head"))) return undefined;
 		if (parsed.kind === "list" || !parsed.project) return undefined;
-		return { forge: "gitlab", repo: parsed.project, number: parsed.iid, raw: text, kind: "mr-url" };
+		return {
+			forge: "gitlab",
+			repo: parsed.project,
+			number: parsed.iid,
+			raw: text,
+			kind: "mr-url",
+			revision: parsed.kind === "diff" ? parsed.revision : undefined,
+		};
 	} catch {
 		return undefined;
 	}
@@ -197,19 +205,40 @@ export function formatReviewRefLabel(ref: ReviewPrRef): string {
  */
 export async function resolveReviewRequest(args: string[], sessionCwd: string): Promise<ReviewRequest> {
 	const rest = [...args];
+	const options: ReviewOptions = { depth: "auto", verify: false };
+	let literal = false;
+	// Only consume options at argument boundaries. Mentioning --verify in prose must not opt in.
+	function consumeOptions() {
+		while (!literal) {
+			const arg = rest[0];
+			if (arg === "--") literal = true;
+			else if (arg === "--verify") options.verify = true;
+			else if (arg === "--quick" || arg === "--deep") {
+				const depth = arg === "--quick" ? "quick" : "deep";
+				if (options.depth !== "auto" && options.depth !== depth) {
+					throw new Error("Choose either --quick or --deep, not both.");
+				}
+				options.depth = depth;
+			} else return;
+			rest.shift();
+		}
+	}
+	consumeOptions();
 	let cwd = sessionCwd;
-	if (rest[0] !== undefined && DIR_ARG_PATTERN.test(rest[0])) {
+	if (!literal && rest[0] !== undefined && DIR_ARG_PATTERN.test(rest[0])) {
 		const dir = resolveToCwd(rest[0], sessionCwd);
 		const stat = await fs.promises.stat(dir).catch(() => undefined);
 		if (stat?.isDirectory()) {
 			cwd = dir;
 			rest.shift();
+			consumeOptions();
 		}
 	}
 	let prRef: ReviewPrRef | undefined;
-	const change = rest[0] !== undefined ? parseCheckoutChange(rest[0]) : undefined;
+	const change = !literal && rest[0] !== undefined ? parseCheckoutChange(rest[0]) : undefined;
 	if (change) {
 		const label = pickerText(rest.shift()!);
+		consumeOptions();
 		try {
 			prRef =
 				change.prefix === "!"
@@ -219,17 +248,27 @@ export async function resolveReviewRequest(args: string[], sessionCwd: string): 
 			const message = error instanceof Error ? error.message : String(error);
 			throw new Error(`Cannot resolve ${label} in ${pickerText(shortenPath(cwd))}: ${message}`);
 		}
-	} else {
-		// `owner/repo#N` counts only first; URL and scheme refs count anywhere.
-		for (const [index, arg] of rest.entries()) {
+	} else if (!literal) {
+		// `owner/repo#N` counts only first; URL and scheme refs count anywhere before `--`.
+		for (const [i, arg] of rest.entries()) {
+			if (arg === "--") {
+				rest.splice(i, 1);
+				break;
+			}
 			const ref = parseReviewPrRef(arg);
-			if (!ref || (index > 0 && ref.kind === "github-ref")) continue;
+			if (!ref && arg.startsWith("mr://")) {
+				throw new Error(
+					"Invalid mr:// target. Use a fully qualified MR URL and supply both full SHAs when pinning a diff.",
+				);
+			}
+			if (!ref || (i > 0 && ref.kind === "github-ref")) continue;
 			prRef = ref;
-			rest.splice(index, 1);
+			rest.splice(i, 1);
+			if (i === 0) consumeOptions();
 			break;
 		}
 	}
-	return { cwd, prRef, extraInstructions: rest.join(" ") };
+	return { cwd, prRef, extraInstructions: rest.join(" "), ...options };
 }
 
 function extractReviewPrRefsFromText(text: string): ReviewPrRef[] {
@@ -253,6 +292,10 @@ export async function fetchPrReviewTarget(cwd: string, ref: ReviewPrRef): Promis
 				iid: ref.number,
 				...(settings ? { settings } : {}),
 			});
+			const { review } = lookup;
+			if (ref.revision && (review?.baseSha !== ref.revision.baseSha || review.headSha !== ref.revision.headSha)) {
+				throw new Error("Requested MR revision is unavailable or has changed.");
+			}
 			return createResolvedReviewTarget(
 				"pr",
 				label,
@@ -260,6 +303,8 @@ export async function fetchPrReviewTarget(cwd: string, ref: ReviewPrRef): Promis
 				`${label} has no diff content available`,
 				{
 					prDiffUrl: `mr://${ref.repo}/${ref.number}/diff`,
+					prDiffQuery: review ? `?base=${review.baseSha}&head=${review.headSha}` : undefined,
+					mr: review ? { ...review, project: ref.repo } : undefined,
 				},
 			);
 		} catch (error) {
@@ -625,18 +670,14 @@ export async function selectReviewChoice(
 function reviewTargetPrompt(
 	ctx: HookCommandContext,
 	target: ResolvedReviewTarget,
-	instructions?: string,
+	request: ReviewRequest,
 ): string | undefined {
 	const issue = getReviewTargetIssue(target);
 	if (issue) {
 		if (ctx.hasUI) ctx.ui.notify(issue, "warning");
 		return undefined;
 	}
-	return buildReviewPrompt(target, instructions);
-}
-
-function buildHeadlessReviewPrompt(focus: string | undefined, repository: string | undefined): string {
-	return prompt.render(reviewHeadlessRequestTemplate, { focus, repository });
+	return buildReviewPrompt(target, request.extraInstructions, request);
 }
 
 /**
@@ -647,13 +688,9 @@ export function liveCommandCwd(api: CustomCommandAPI, ctx: HookCommandContext): 
 	return ctx.sessionManager?.getCwd?.() || api.cwd;
 }
 
-function buildCustomReviewPrompt(instructions: string, repository: string | undefined): string {
-	return prompt.render(reviewCustomRequestTemplate, { instructions, repository });
-}
-
 export class ReviewCommand implements CustomCommand {
 	name = "review";
-	description = "Launch interactive code review";
+	description = "Review changes [--quick | --deep] [--verify] [dir] [PR | MR | #N | !N] [focus]";
 
 	constructor(private readonly api: CustomCommandAPI) {}
 
@@ -673,7 +710,7 @@ export class ReviewCommand implements CustomCommand {
 		if (prRef) {
 			try {
 				const target = await resolvePrReviewTarget(request.cwd, ctx, prRef);
-				const result = target ? reviewTargetPrompt(ctx, target, extraInstructions) : undefined;
+				const result = target ? reviewTargetPrompt(ctx, target, request) : undefined;
 				return (
 					result ??
 					(ctx.hasUI ? undefined : `Unable to review ${formatReviewRefLabel(prRef)}: no diff content available.`)
@@ -683,7 +720,11 @@ export class ReviewCommand implements CustomCommand {
 			}
 		}
 		if (!ctx.hasUI) {
-			return buildHeadlessReviewPrompt(extraInstructions, reviewRepository(request.cwd, sessionCwd));
+			return buildReviewPrompt(
+				{ kind: "headless", repository: reviewRepository(request.cwd, sessionCwd) },
+				extraInstructions,
+				request,
+			);
 		}
 		const selection = await selectReviewChoice(ctx, request.cwd, { includeCustom: !extraInstructions });
 		if (!selection) return undefined;
@@ -691,7 +732,7 @@ export class ReviewCommand implements CustomCommand {
 		const repository = reviewRepository(cwd, sessionCwd);
 		if (choice.kind === "pr") {
 			const target = await resolvePrReviewTarget(cwd, ctx, choice.ref);
-			return target ? reviewTargetPrompt(ctx, target, extraInstructions) : undefined;
+			return target ? reviewTargetPrompt(ctx, target, request) : undefined;
 		}
 		if (choice.kind === "custom") {
 			const instructions = await ctx.ui.editor(
@@ -702,16 +743,17 @@ export class ReviewCommand implements CustomCommand {
 			);
 			if (!instructions?.trim()) return undefined;
 			const target = await readUncommittedReviewTarget(cwd).catch(() => undefined);
-			if (target?.rawDiff.trim()) {
+			if (target?.snapshot.files.length) {
 				return buildReviewPrompt(
 					{ ...target, mode: `Custom review: ${instructions.split("\n")[0].slice(0, 60)}…`, repository },
 					instructions,
+					request,
 				);
 			}
-			return buildCustomReviewPrompt(instructions, repository);
+			return buildReviewPrompt({ kind: "custom", repository }, instructions, request);
 		}
 		const target = await resolveLocalReviewTarget(choice.kind, cwd, ctx.ui);
-		return target ? reviewTargetPrompt(ctx, { ...target, repository }, extraInstructions) : undefined;
+		return target ? reviewTargetPrompt(ctx, { ...target, repository }, request) : undefined;
 	}
 }
 

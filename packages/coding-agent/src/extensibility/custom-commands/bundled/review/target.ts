@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
+import type { MrReviewContext } from "../../../../tools/glab-mr";
 import { parseReviewDiffSnapshot, type ReviewDiffSnapshot } from "./diff";
 
 export type LocalReviewKind = "base-branch" | "uncommitted" | "commit";
@@ -18,8 +19,9 @@ export interface ResolvedReviewTarget {
 	contextInstruction?: string;
 	/** Base URL for per-file slices of the original, unfiltered PR/MR diff. */
 	prDiffUrl?: string;
-	/** Leading `?at=<generation>` when `prDiffUrl` is pinned, otherwise empty. */
+	/** Query pinning a GitHub generation or guarding a GitLab base/head pair. */
 	prDiffQuery?: string;
+	mr?: MrReviewContext & { project: string };
 	/** Checkout root of a local review run outside the session cwd; diff paths are relative to it. */
 	repository?: string;
 }
@@ -46,7 +48,7 @@ export function createResolvedReviewTarget(
 	emptyMessage: string,
 	options: Pick<
 		ResolvedReviewTarget,
-		"filteredMessage" | "diffInstruction" | "contextInstruction" | "prDiffUrl" | "prDiffQuery"
+		"filteredMessage" | "diffInstruction" | "contextInstruction" | "prDiffUrl" | "prDiffQuery" | "mr"
 	> = {},
 ): ResolvedReviewTarget {
 	return {

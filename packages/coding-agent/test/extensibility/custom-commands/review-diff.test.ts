@@ -1,5 +1,8 @@
 import { describe, expect, it } from "bun:test";
-import { parseReviewDiffSnapshot } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review/diff";
+import {
+	parseReviewDiffSnapshot,
+	planReview,
+} from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review/diff";
 
 const parse = (...lines: string[]) => parseReviewDiffSnapshot(lines.join("\n")).files;
 
@@ -118,5 +121,98 @@ describe("parseReviewDiffSnapshot", () => {
 			{ path: "src/café new.ts", oldPath: "src/café old.ts", newPath: "src/café new.ts" },
 			{ path: "src/a.ts", oldPath: "src/a.ts", newPath: "src/a.ts", linesAdded: 1, linesRemoved: 1 },
 		]);
+	});
+});
+
+describe("planReview", () => {
+	function additions(path: string, line: string, count = 1): string {
+		const rows = `+${line}\n`.repeat(count);
+		return `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -0,0 +1,${count} @@\n${rows}`;
+	}
+
+	it("does not dispatch for an excluded-only patch, even in deep mode", () => {
+		const snapshot = parseReviewDiffSnapshot(additions("package-lock.json", "charge()"));
+		for (const depth of ["auto", "quick", "deep"] as const) {
+			expect(planReview(snapshot, depth).assignments).toEqual([]);
+		}
+	});
+
+	it("keeps routine changes small unless deep review requests independent lenses", () => {
+		const snapshot = parseReviewDiffSnapshot(additions("src/label.ts", "return label.trim();"));
+		expect(planReview(snapshot, "auto").assignments).toHaveLength(1);
+		const { assignments } = planReview(snapshot, "deep");
+		expect(new Set(assignments).size).toBeGreaterThanOrEqual(4);
+		for (const lens of [/correctness/i, /regressions/i, /tests/i, /architecture/i]) {
+			expect(assignments.some(scope => lens.test(scope))).toBe(true);
+		}
+	});
+
+	it("escalates small consequential edits, including removals, without echoing patch data", () => {
+		for (const [code, reason] of [
+			["+await chargeCard(privateValue);", /money/i],
+			["+DELETE FROM records WHERE id = privateValue", /state/i],
+			["-await retry(privateValue);", /retry/i],
+			["+await Promise.all(privateValue);", /concurrency/i],
+			["+res.status(409).json(privateValue);", /API/],
+		] as const) {
+			const snapshot = parseReviewDiffSnapshot(`diff --git a/one b/one\n--- a/one\n+++ b/one\n@@ -1 +1 @@\n${code}`);
+			const plan = planReview(snapshot, "auto");
+			expect(plan.assignments.length).toBeGreaterThan(1);
+			expect(plan.reasons.join(" ")).toMatch(reason);
+			expect(plan.reasons.join(" ")).not.toContain("privateValue");
+			expect(planReview(snapshot, "quick").assignments).toHaveLength(1);
+		}
+	});
+
+	it("does not inflate auto review for examples, fixtures, comments or unchanged context", () => {
+		const snapshot = parseReviewDiffSnapshot(
+			additions("README.md", "retry(payment)", 300) +
+				additions("test/fixtures/sample.ts", "charge()", 300) +
+				additions("src/notes.ts", "// retry(payment)", 300) +
+				"diff --git a/main.ts b/main.ts\n--- a/main.ts\n+++ b/main.ts\n@@ -1 +1,2 @@\n charge();\n+showLabel(); // retry()",
+		);
+		expect(planReview(snapshot, "auto").assignments).toHaveLength(1);
+	});
+
+	it("covers both a large single module and a change spread across small modules", () => {
+		const large = parseReviewDiffSnapshot(additions("src/one.ts", "renderItem();", 700));
+		const spread = parseReviewDiffSnapshot(
+			Array.from({ length: 10 }, (_, i) => additions(`module${i}/index.ts`, "renderItem();")).join(""),
+		);
+		for (const snapshot of [large, spread]) {
+			expect(planReview(snapshot, "auto").assignments.length).toBeGreaterThan(1);
+		}
+	});
+
+	it("assigns large patch shards by original diff index across excluded files", () => {
+		const snapshot = parseReviewDiffSnapshot(
+			additions("bun.lock", "first") +
+				additions("one.ts", "renderItem();", 600) +
+				additions("out/generated.js", "third") +
+				additions("two.ts", "showItem();", 600),
+		);
+		const scopes = planReview(snapshot, "auto").assignments.filter(scope => scope.startsWith("Correctness:"));
+		expect(scopes.map(scope => scope.match(/diff index (\d+)/)?.[1])).toEqual(["2", "4"]);
+	});
+
+	it("splits huge changes into distinct bounded scopes without embedding paths", () => {
+		const snapshot = parseReviewDiffSnapshot(
+			Array.from({ length: 32 }, (_, i) => additions(`privatePath${i}.ts`, "renderItem();", 500)).join(""),
+		);
+		for (const depth of ["auto", "deep"] as const) {
+			const { assignments } = planReview(snapshot, depth);
+			expect(assignments.length).toBeGreaterThan(4);
+			expect(assignments.length).toBeLessThanOrEqual(16);
+			expect(new Set(assignments).size).toBe(assignments.length);
+			expect(assignments.join(" ")).not.toContain("privatePath");
+		}
+		expect(planReview(snapshot, "quick").assignments).toHaveLength(1);
+	});
+
+	it("does not confuse unknown scope with an empty patch", () => {
+		for (const depth of ["auto", "quick"] as const) {
+			expect(planReview(undefined, depth).assignments).toHaveLength(1);
+		}
+		expect(planReview(undefined, "deep").assignments).toHaveLength(4);
 	});
 });

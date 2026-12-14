@@ -224,6 +224,7 @@ async function driveEditorOverlay<T>(
 	artifactsDir: string | null = null,
 ): Promise<T | undefined> {
 	const ctx = {
+		hasUI: true,
 		cwd,
 		sessionManager: {
 			getCwd: () => cwd,
@@ -232,6 +233,7 @@ async function driveEditorOverlay<T>(
 			ensureOnDisk: async () => {},
 		},
 		ui: {
+			select: async (_title: string, choices: string[]) => choices[0],
 			notify: vi.fn(),
 			custom: async <R>(factory: ExtensionCustomFactory<R>) => {
 				let result: R | undefined;
@@ -312,6 +314,24 @@ describe("/annotate contracts", () => {
 		});
 	});
 
+	it("resumes the saved review depth and notes without carrying over permission to run tests", async () => {
+		await withTempDir(async dir => {
+			const start = (ctx: CustomCommandContext) =>
+				runAnnotateCommand(API, "code-review acme/app#7 --deep --verify", ctx, {
+					resolvePrReviewTarget: async () =>
+						createResolvedReviewTarget("pr", "PR acme/app#7", SAMPLE_DIFF, "Empty"),
+				});
+			await driveEditorOverlay("/w", ["A", "check value", ENTER, "\x1b"], start, dir);
+			const resume = (ctx: CustomCommandContext) =>
+				runAnnotateCommand(API, "", ctx, { selectAnnotationSourceKind: async () => "draft" });
+			const prompt = await driveEditorOverlay("/w", ["\t", "\t", UP, ENTER], resume, dir);
+			expect(prompt).toContain("check value");
+			expect(prompt).toContain("Deep review: 4 initial reviewers");
+			expect(prompt).toContain("Static only");
+			expect(prompt).not.toContain("Run targeted regression tests");
+		});
+	});
+
 	it("resolves the selected local target in the live session cwd and pastes code notes without submitting", async () => {
 		const { ctx, select, pasted } = createContext({
 			selectResults: ["Code review", "2. Review uncommitted changes"],
@@ -333,7 +353,6 @@ describe("/annotate contracts", () => {
 		expect(resolveLocalReviewTarget).toHaveBeenCalledTimes(1);
 		expect(resolveLocalReviewTarget.mock.calls[0]!.slice(0, 2)).toEqual(["uncommitted", "/live-worktree"]);
 		expect(showCodeReviewOverlay).toHaveBeenCalledTimes(1);
-		expect(showCodeReviewOverlay).toHaveBeenCalledWith(ctx, target, undefined, undefined);
 		expect(pasted()).toContain(note);
 	});
 
@@ -358,7 +377,6 @@ describe("/annotate contracts", () => {
 		expect(resolvePrReviewTarget).toHaveBeenCalledTimes(1);
 		expect(resolvePrReviewTarget.mock.calls[0]?.[0]).toBe("/live-worktree");
 		expect(resolvePrReviewTarget.mock.calls[0]?.[2]).toMatchObject({ repo: "acme/project", number: 42 });
-		expect(showCodeReviewOverlay).toHaveBeenCalledWith(ctx, target, undefined, undefined);
 		expect(pasted()).toContain("picked PR note");
 	});
 
@@ -387,7 +405,7 @@ describe("/annotate contracts", () => {
 		const showCodeReviewOverlay = vi.fn(async () => ({ action: "review" as const, annotations: [annotation] }));
 		const prompt = await runAnnotateCommand(
 			API,
-			"code-review https://github.com/acme/project/pull/42 focus on this line",
+			"code-review --deep https://github.com/acme/project/pull/42 focus on this line",
 			ctx,
 			{ resolvePrReviewTarget, showCodeReviewOverlay },
 		);
@@ -395,7 +413,8 @@ describe("/annotate contracts", () => {
 		expect(resolvePrReviewTarget.mock.calls[0]?.[0]).toBe("/workspace");
 		expect(resolvePrReviewTarget.mock.calls[0]?.[2]).toMatchObject({ repo: "acme/project", number: 42 });
 		expect(showCodeReviewOverlay).toHaveBeenCalledTimes(1);
-		expect(showCodeReviewOverlay).toHaveBeenCalledWith(ctx, target, "focus on this line", undefined);
+		expect(prompt).toContain("Deep review: 4 initial reviewers");
+		expect(prompt).toContain("Static only");
 		expect(prompt).toContain(contextInstruction);
 		expect(prompt).not.toContain("MAY read full file context as needed via `read`");
 		expect(countOccurrences(prompt!, "focus on this line")).toBe(1);

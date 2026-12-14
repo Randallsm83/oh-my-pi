@@ -13,6 +13,7 @@
   - Advisor notes delivered mid-run.
   - Stats attribution for mounted tools: `xd://` device calls in sessions recorded before upstream 19.1.0, and tool commands run inside a `bash` line since then (read from the result's `details.toolCommands`). Code: `packages/stats/src/parser.ts`, `packages/stats/src/db.ts`.
   - On Windows, isolated tasks and `/wt` pass the physical source path to ovnfs. Use `checkoutSource` (`src/ovnfs/checkouts.ts:35`): Bun's `realpathSync` can keep a volume mount alias that ovnfs cannot open. Task checkout and initial capture must use the same path (`src/task/ovnfs.ts (253-259)`, `src/worktree/ovnfs.ts:117`).
+  - `/review` and `/annotate code-review` share the risk-based review plan and GitLab revision checks. When changing either command, keep test execution opt-in: resuming a draft restores depth and notes, not `--verify`. See [review behavior](docs/slash-command-internals.md#15-bundled-command-note-review) and `packages/coding-agent/src/prompts/review-request.md`.
 
 ## Architecture & Data Flow
 

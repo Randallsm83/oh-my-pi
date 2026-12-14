@@ -148,14 +148,98 @@ export function parseReviewDiffSnapshot(rawDiff: string): ReviewDiffSnapshot {
 	return { files, excluded, totalAdded, totalRemoved };
 }
 
-export function getRecommendedReviewAgentCount(snapshot: ReviewDiffSnapshot): number {
-	const totalLines = snapshot.totalAdded + snapshot.totalRemoved;
-	const fileCount = snapshot.files.length;
-	if (totalLines < 100 || fileCount <= 2) return 1;
-	if (totalLines < 500) return Math.min(2, fileCount);
-	if (totalLines < 2000) return Math.min(4, Math.ceil(fileCount / 3));
-	if (totalLines < 5000) return Math.min(8, Math.ceil(fileCount / 2));
-	return Math.min(16, fileCount);
+export type ReviewDepth = "auto" | "quick" | "deep";
+
+export interface ReviewPlan {
+	assignments: string[];
+	reasons: string[];
+}
+
+const GENERAL_REVIEW = "General review: check correctness, regressions and test coverage across the change.";
+const REVIEW_LENSES = [
+	"Correctness: trace changed logic, edge cases and failure paths.",
+	"Regressions: check existing callers, compatibility and user-visible behavior.",
+	"Tests: identify missing cases and assertions that would miss incorrect behavior.",
+	"Architecture: check ownership, dependencies and interactions across boundaries.",
+];
+const LOW_SIGNAL_PATH = /(?:^|\/)(?:docs?|examples?|fixtures?|__fixtures__)\/|\.(?:mdx?|rst|adoc|txt|fixture\.\w+)$/i;
+const REVIEW_SIGNALS = [
+	{
+		pattern:
+			/(?:\b|_)(?:charge|refund|payment|billing|invoice|debit|credit|money|currency|price|balance|amount|cents)|(?:totalCents|payment|refund)\b/i,
+		reason: "money handling",
+	},
+	{
+		pattern:
+			/\b(?:delete\s+from|drop\s+(?:table|column|database)|truncate\b|(?:delete|destroy|purge|unlink|transaction)\w*\s*\()/i,
+		reason: "persistent state changes",
+	},
+	{
+		pattern: /\b(?:retry|retries|backoff|concurren|mutex|semaphore|idempoten|Promise\.(?:all|race))|retries\b/i,
+		reason: "retry or concurrency behavior",
+	},
+	{
+		pattern:
+			/\b(?:(?:router|app)\.(?:get|post|put|patch|delete)|(?:res|response)\.(?:status|json|send)|export\s+(?:interface|type))\b/i,
+		reason: "API contract changes",
+	},
+];
+
+/** Unknown scope still needs review; a known empty snapshot does not. */
+export function planReview(snapshot: ReviewDiffSnapshot | undefined, depth: ReviewDepth): ReviewPlan {
+	if (snapshot?.files.length === 0) return { assignments: [], reasons: ["no reviewable files"] };
+	if (depth === "quick") return { assignments: [GENERAL_REVIEW], reasons: ["quick review requested"] };
+
+	const reasons: string[] = [];
+	const sections: number[] = [];
+	let lines = 0;
+	for (const file of snapshot?.files ?? []) {
+		if (LOW_SIGNAL_PATH.test(file.path)) continue;
+		const before = lines;
+		for (const row of file.rows) {
+			if (row.kind !== "added" && row.kind !== "removed") continue;
+			const line = row.content.trimStart();
+			const comment = line.search(/\/\/|\/\*|<!--|(?:^|\s)(?:#|--\s)/);
+			const code = comment < 0 ? line : line.slice(0, comment);
+			if (!code || /^\*(?:\/|\s|$)/.test(code)) continue;
+			lines++;
+			for (const { pattern, reason } of REVIEW_SIGNALS) {
+				if (pattern.test(code) && !reasons.includes(reason)) reasons.push(reason);
+			}
+		}
+		if (lines > before) sections.push(file.diffIndex);
+	}
+
+	let reviewers = reasons.length ? 3 : 1;
+	if (lines >= 100) {
+		reasons.push(`${lines} substantive changed lines`);
+		reviewers = Math.max(reviewers, lines >= 500 ? 4 : 2);
+	}
+	if (sections.length >= 8) {
+		reasons.push(`changes span ${sections.length} code sections`);
+		reviewers = 4;
+	}
+	if (depth === "deep") {
+		reasons.push("deep review requested");
+		reviewers = 4;
+	}
+	if (reviewers === 1) {
+		return { assignments: [GENERAL_REVIEW], reasons: [snapshot ? "limited change scope" : "scope not yet known"] };
+	}
+
+	// The table and remote diff URLs retain original indices, including gaps for exclusions.
+	const shards = Math.min(16 - (reviewers - 1), sections.length, Math.ceil(lines / 1000));
+	const assignments = REVIEW_LENSES.slice(0, reviewers);
+	if (shards > 1) {
+		assignments.shift();
+		for (let i = 0; i < shards; i++) {
+			const first = sections[Math.floor((i * sections.length) / shards)]!;
+			const last = sections[Math.floor(((i + 1) * sections.length) / shards) - 1]!;
+			const area = first === last ? `diff index ${first}` : `diff indices ${first} through ${last}`;
+			assignments.push(`${REVIEW_LENSES[0]} Focus on ${area}.`);
+		}
+	}
+	return { assignments, reasons };
 }
 
 /** Returns content rows only, preserving the patch's original row ordering. */

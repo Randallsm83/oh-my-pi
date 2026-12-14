@@ -23,6 +23,8 @@ import {
 	assertGitlabHostTrustedForEnvToken,
 	GITLAB_PATH_SEGMENT_PATTERN,
 	getOrFetchMrDiff,
+	type MrDiffRevision,
+	parseMrDiffRevision,
 	resolveDefaultGitlabProjectMemoized,
 } from "../tools/glab-mr";
 import { formatFreshnessNote } from "../tools/github-cache";
@@ -58,6 +60,7 @@ export interface ParsedMrDiffUrl {
 	iid: number;
 	mode: "list" | "all" | "slice";
 	index?: number;
+	revision?: MrDiffRevision;
 }
 
 export type ParsedMrUrl = ParsedMrListUrl | ParsedMrSingleUrl | ParsedMrDiffUrl;
@@ -148,7 +151,17 @@ export function parseMrUrl(url: InternalUrl): ParsedMrUrl {
 	if (iidIndex !== undefined && mode !== undefined) {
 		const iid = parsePositiveDecimalInt(all[iidIndex]);
 		if (iid === undefined) throw new Error(INVALID_MR_URL);
-		if (iidIndex === 0) return { kind: "diff", iid, mode, index };
+		const diff: ParsedMrDiffUrl = { kind: "diff", iid, mode, index };
+		if (url.searchParams.has("base") || url.searchParams.has("head")) {
+			const bases = url.searchParams.getAll("base");
+			const heads = url.searchParams.getAll("head");
+			const revision = parseMrDiffRevision(bases[0], heads[0]);
+			if (!revision || bases.length !== 1 || heads.length !== 1) {
+				throw new Error("Invalid mr:// diff revision. Supply one full base SHA and one full head SHA.");
+			}
+			diff.revision = revision;
+		}
+		if (iidIndex === 0) return diff;
 
 		const segments = all.slice(1, iidIndex);
 		if (
@@ -158,7 +171,8 @@ export function parseMrUrl(url: InternalUrl): ParsedMrUrl {
 		) {
 			throw new Error(INVALID_MR_URL);
 		}
-		return { kind: "diff", project: `${host.toLowerCase()}/${segments.join("/")}`, iid, mode, index };
+		diff.project = `${host.toLowerCase()}/${segments.join("/")}`;
+		return diff;
 	}
 
 	const trailingIid = all.length >= 4 ? parsePositiveDecimalInt(all[last]) : undefined;
@@ -315,17 +329,23 @@ export class MrProtocolHandler implements ProtocolHandler {
 		}
 
 		const project = await resolveMrProject(parsed.project, cwd, context?.signal, `mr://${parsed.iid}/diff`);
+		const { revision } = parsed;
 		const lookup = await getOrFetchMrDiff({
 			cwd,
 			project,
 			iid: parsed.iid,
 			signal: context?.signal,
 			settings: context?.settings,
+			includeReview: revision !== undefined,
 		});
+		if (revision && (lookup.review?.baseSha !== revision.baseSha || lookup.review?.headSha !== revision.headSha)) {
+			throw new Error("GitLab MR diff revision changed or could not be verified. Run /review again.");
+		}
 		return renderDiffFamilyResource(url, parsed.mode, parsed.index, lookup, {
 			baseUrl: `mr://${project}/${parsed.iid}`,
 			heading: `Merge Request Diff: ${project}!${parsed.iid}`,
 			noun: "MR",
+			query: revision ? `?base=${revision.baseSha}&head=${revision.headSha}` : undefined,
 		});
 	}
 }

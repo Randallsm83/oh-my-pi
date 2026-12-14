@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
+import { getOrFetchMrDiff, resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
 import { resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { formatGlabFailure, gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -23,6 +24,17 @@ diff --git a/src/two.ts b/src/two.ts
 `;
 const secondSection = diffText.slice(diffText.indexOf("diff --git a/src/two.ts"));
 const updatedDiffText = diffText.replaceAll("src/one.ts", "src/current.ts").replace("-one\n+uno", "-old\n+new");
+const baseSha = "a".repeat(40);
+const headSha = "b".repeat(40);
+const nextSha = "c".repeat(40);
+const mrMetadata = {
+	sha: headSha,
+	diff_refs: { base_sha: baseSha, head_sha: headSha, start_sha: "d".repeat(40) },
+	title: "Rename one",
+	description: "Update both translations.",
+};
+const movedMr = { ...mrMetadata, sha: nextSha, diff_refs: { ...mrMetadata.diff_refs, head_sha: nextSha } };
+const pin = `?base=${baseSha}&head=${headSha}`;
 
 const ENV_KEYS = [
 	"OMP_GITHUB_CACHE_DB",
@@ -96,12 +108,105 @@ describe("mr:// diff family", () => {
 		expect(textSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it("returns live review metadata even when the patch is reused", async () => {
+		const options = { cwd: tempDir, project: "gitlab.com/g/p", iid: 7 };
+		const metadata = stubMrRevision();
+		vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
+		const live = await getOrFetchMrDiff(options);
+		expect(live.review).toEqual({ baseSha, headSha, title: "Rename one", description: "Update both translations." });
+		expect(live.payload).not.toHaveProperty("review");
+
+		metadata.mockResolvedValue({ ...mrMetadata, title: "Revised title", description: null });
+		const cached = await getOrFetchMrDiff(options);
+		expect(cached.status).toBe("fresh");
+		expect(cached.payload.unified).toBe(diffText);
+		expect(cached.review).toMatchObject({ baseSha, headSha, title: "Revised title" });
+		expect(cached.review?.description).toBeUndefined();
+	});
+
+	it("verifies reviews without a cache identity but skips probes for plain uncached reads", async () => {
+		delete process.env.GITLAB_TOKEN;
+		const metadata = stubMrRevision();
+		vi.spyOn(gitlab, "text").mockResolvedValueOnce(diffText).mockResolvedValue(updatedDiffText);
+		const lookup = await getOrFetchMrDiff({ cwd: tempDir, project: "gitlab.com/g/p", iid: 7 });
+		expect(lookup.status).toBe("disabled");
+		expect(lookup.review).toMatchObject({ baseSha, headSha });
+
+		metadata.mockClear();
+		const live = await InternalUrlRouter.instance().resolve("mr://gitlab.com/g/p/7/diff/all");
+		expect(live.content).toBe(updatedDiffText);
+		expect(metadata).not.toHaveBeenCalled();
+	});
+
+	it.each([true, false])("keeps pins on linked slices and refuses base or head drift (cache: %s)", async enabled => {
+		const settings = Settings.isolated({ "github.cache.enabled": enabled });
+		const metadata = stubMrRevision();
+		vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
+		const router = InternalUrlRouter.instance();
+		const url = "mr://gitlab.com/g/p/7/diff";
+		const listing = await router.resolve(`${url}${pin}`, { settings });
+		expect(listing.content).toContain(`${url}/2${pin}`);
+		const slice = await router.resolve(`${url}/2${pin}`, { settings });
+		expect(slice.content).toBe(secondSection);
+		expect(slice.notes).toContain(`Read all: ${url}/all${pin}`);
+		expect((await router.resolve(`${url}/all${pin}`, { settings })).content).toBe(diffText);
+
+		metadata.mockResolvedValue(movedMr);
+		await expect(router.resolve(`${url}/2${pin}`, { settings })).rejects.toThrow(/revision changed/i);
+		metadata.mockResolvedValue({ ...mrMetadata, diff_refs: { ...mrMetadata.diff_refs, base_sha: nextSha } });
+		await expect(router.resolve(`${url}/all${pin}`, { settings })).rejects.toThrow(/revision changed/i);
+	});
+
+	it.each([true, false])(
+		"does not tie a moving or unverifiable patch to its first probe (cache: %s)",
+		async enabled => {
+			const settings = Settings.isolated({ "github.cache.enabled": enabled });
+			const options = { cwd: tempDir, project: "gitlab.com/g/p", iid: 7, settings };
+			const metadata = stubMrRevision();
+			vi.spyOn(gitlab, "text")
+				.mockImplementationOnce(async () => {
+					metadata.mockResolvedValue(movedMr);
+					return diffText;
+				})
+				.mockImplementationOnce(async () => {
+					metadata.mockRejectedValue(new Error("revision unavailable"));
+					return updatedDiffText;
+				});
+			await expect(getOrFetchMrDiff(options)).rejects.toThrow(/revision changed/i);
+			const unverified = await getOrFetchMrDiff(options);
+			expect(unverified.payload.unified).toBe(updatedDiffText);
+			expect(unverified.review).toBeUndefined();
+		},
+	);
+
+	it("refuses pins while GitLab prepares new refs but keeps live diff-only reads available", async () => {
+		const metadata = stubMrRevision();
+		vi.spyOn(gitlab, "text").mockResolvedValueOnce(diffText).mockResolvedValue(updatedDiffText);
+		const router = InternalUrlRouter.instance();
+		const url = "mr://gitlab.com/g/p/7/diff/all";
+		expect((await router.resolve(`${url}${pin}`)).content).toBe(diffText);
+		metadata.mockResolvedValue({ ...mrMetadata, sha: nextSha });
+		await expect(router.resolve(`${url}${pin}`)).rejects.toThrow(/could not be verified/i);
+		metadata.mockResolvedValue({ sha: headSha, diff_refs: null });
+		await expect(router.resolve(`${url}${pin}`)).rejects.toThrow(/could not be verified/i);
+		expect((await router.resolve(url)).content).toBe(updatedDiffText);
+	});
+
+	it("rejects incomplete, abbreviated and ambiguous pins instead of reading the live diff", async () => {
+		const router = InternalUrlRouter.instance();
+		stubMrRevision();
+		vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
+		const queries = [`?base=${baseSha}`, `?head=${headSha}`, `?base=a&head=${headSha}`, `${pin}&head=${nextSha}`];
+		for (const query of queries) {
+			await expect(router.resolve(`mr://gitlab.com/g/p/7/diff/1${query}`)).rejects.toThrow(
+				/invalid mr:\/\/ diff revision/i,
+			);
+		}
+	});
+
 	it("refreshes the patch when the live refs change", async () => {
 		const project = "gitlab.example.com/acme/api";
-		let metadata = {
-			sha: "head-a",
-			diff_refs: { base_sha: "base-a", head_sha: "head-a", start_sha: "start-a" },
-		};
+		let metadata = mrMetadata;
 		vi.spyOn(gitlab, "json").mockImplementation(async (_cwd, args) => {
 			if (args.join(" ") !== "api --hostname gitlab.example.com projects/acme%2Fapi/merge_requests/7") {
 				throw new Error(`Unexpected glab json call: ${args.join(" ")}`);
@@ -113,10 +218,7 @@ describe("mr:// diff family", () => {
 		const liveUrl = `mr://${project}/7/diff`;
 		await router.resolve(liveUrl);
 
-		metadata = {
-			sha: "head-b",
-			diff_refs: { base_sha: "base-b", head_sha: "head-b", start_sha: "start-b" },
-		};
+		metadata = movedMr;
 		const updated = await router.resolve(liveUrl);
 
 		expect(updated.content).toContain("src/current.ts");
@@ -130,7 +232,7 @@ describe("mr:// diff family", () => {
 				if (cwd !== repoDir) throw new Error("not a git repository");
 				return { web_url: "https://git.own.example/acme/platform/api" } as never;
 			}
-			return { sha: "head-a", diff_refs: { base_sha: "base-a", head_sha: "head-a" } } as never;
+			return mrMetadata as never;
 		});
 		vi.spyOn(gitlab, "text").mockResolvedValue(diffText);
 
@@ -213,11 +315,7 @@ describe("mr:// diff family", () => {
 const spyGitlabJson = (handler: (cwd: string, args: string[]) => Promise<unknown>) =>
 	vi.spyOn(gitlab, "json").mockImplementation((cwd, args) => handler(cwd, args) as Promise<never>);
 
-const stubMrRevision = (revision = "head-a") =>
-	vi.spyOn(gitlab, "json").mockResolvedValue({
-		sha: revision,
-		diff_refs: { base_sha: "base-a", head_sha: revision, start_sha: "start-a" },
-	} as never);
+const stubMrRevision = () => vi.spyOn(gitlab, "json").mockResolvedValue(mrMetadata);
 
 describe("mr:// list and single-MR views", () => {
 	const sampleMr = {

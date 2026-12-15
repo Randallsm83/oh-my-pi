@@ -37,6 +37,7 @@ import type { ModelRegistry } from "../../config/model-registry";
 import { type Settings, withActiveSettings } from "../../config/settings";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
+import type { ContextGauge } from "../../ui/status/facts";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
@@ -643,6 +644,7 @@ export const UNAVAILABLE_ANNOTATIONS: ExtensionAnnotationsAPI = Object.freeze({
 export interface ExtensionHostUIContext extends ExtensionUIContext {
 	/** Set an editor widget attributed to a resolved extension entry path. */
 	setOwnedWidget?(owner: string, key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void;
+	setOwnedContextGauge?(owner: string, segments: ContextGauge | undefined): void;
 }
 
 export class ExtensionRunner {
@@ -1281,6 +1283,7 @@ export class ExtensionRunner {
 		const bound: ExtensionUIContext = Object.create(ui, {
 			setWidget: { value: setWidget, writable: true, enumerable: true, configurable: true },
 		});
+		if (ui.setOwnedContextGauge) bound.setContextGauge = ui.setOwnedContextGauge.bind(ui, owner);
 		cache?.set(owner, bound);
 		return bound;
 	}

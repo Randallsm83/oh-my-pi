@@ -89,6 +89,7 @@ import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
 import type { ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
 import type { VimMode } from "../../ui/composer/vim";
+import type { ContextGauge } from "../../ui/status/facts";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { CodeReviewAnnotation, TextReviewAnnotation } from "../custom-commands/bundled/annotate/annotation-types";
 export type { ComposerDecoration, ComposerDecorator, SubmitTransform } from "../../ui/composer/composer";
@@ -522,6 +523,9 @@ export interface ExtensionUIContext {
 
 	/** Set status text in the footer/status bar. Pass undefined to clear. */
 	setStatus(key: string, text: string | undefined): void;
+
+	/** Color the terminal's existing context gauge without adding rows. Pass undefined to restore its accent. */
+	setContextGauge?(segments: ContextGauge | undefined): void;
 
 	/** Set the working/loading message shown during streaming. Call with no argument to restore default. */
 	setWorkingMessage(message?: string): void;

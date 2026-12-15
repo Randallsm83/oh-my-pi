@@ -25,7 +25,7 @@ import type { JobWidgetSparkBlock, JobWidgetView } from "../../tools/details/job
 import type { ComposerShape, ComposerStatusSource, StatusAttachment } from "../styles/composer/shapes";
 import { jobWidgetGlance, plainLine, toneColor } from "../tools/jobs/widget";
 import "../styles/status";
-import type { StatusFacts, StatusPlacement } from "./facts";
+import type { ContextGauge, StatusFacts, StatusPlacement } from "./facts";
 import { keyedItems } from "./keyed-items";
 import type { LookPiece, SegLook } from "./look";
 import { effectiveStatusSettings, type SegMotion, segmentView } from "./segments";
@@ -143,6 +143,7 @@ export function SegMotionNode(props: { readonly motion: SegMotion }): JSXNode {
 export interface StatusLineProps {
 	readonly settings: Accessor<StatusLineSettings>;
 	readonly facts: Accessor<StatusFacts>;
+	readonly contextGauge?: Accessor<ContextGauge | undefined>;
 	readonly placement: Accessor<StatusPlacement>;
 }
 
@@ -166,6 +167,7 @@ export type StatusTopLook = {
 	/** Seed of the session accent (the gauge's lit color); undefined when off or unnamed. */
 	readonly accent?: string;
 	readonly context: StatusFacts["context"];
+	readonly contextGauge?: ContextGauge;
 	readonly autoCompact: boolean;
 	readonly compaction?: StatusFacts["compaction"];
 	/** Dim it all (the view is proxied at a subagent). */
@@ -226,6 +228,15 @@ export function createStatusLine(props: StatusLineProps): {
 		const look = (): StatusTopLook => {
 			const settings = effectiveStatusSettings(props.settings());
 			const facts = props.facts();
+			const faint = facts.focusedAgentId !== undefined;
+			const contextGauge =
+				!faint &&
+				attachment !== "top-rule-chip" &&
+				(settings.contextLine ?? "embedded") === "embedded" &&
+				facts.context.window > 0 &&
+				(facts.context.percent ?? 0) > 0
+					? props.contextGauge?.()
+					: undefined;
 			return {
 				attachment,
 				segs: barSegs(),
@@ -233,10 +244,11 @@ export function createStatusLine(props: StatusLineProps): {
 				transparent: settings.transparent === true,
 				...(settings.contextLine ? { contextLine: settings.contextLine } : {}),
 				...(settings.sessionAccent !== false && facts.sessionName ? { accent: facts.sessionName } : {}),
+				...(contextGauge?.length ? { contextGauge } : {}),
 				context: facts.context,
 				autoCompact: facts.autoCompact,
 				...(facts.compaction ? { compaction: facts.compaction } : {}),
-				faint: facts.focusedAgentId !== undefined,
+				faint,
 			};
 		};
 		return (<status role="omp.status.top" term={look} />) as UiNode;

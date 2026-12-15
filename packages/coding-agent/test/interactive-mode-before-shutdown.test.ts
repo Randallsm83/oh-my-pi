@@ -292,6 +292,7 @@ async function createShutdownHost() {
 			shutdownRequested: false,
 			syncComposerShape() {},
 			syncExtensionLinks() {},
+			shell: { native: () => false },
 			session: {
 				extensionRunner: runner,
 				get isStreaming() {

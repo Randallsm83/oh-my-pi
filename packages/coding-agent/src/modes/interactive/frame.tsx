@@ -383,7 +383,12 @@ export class AppFrame {
 			}),
 		};
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
-		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
+		const line = createStatusLine({
+			settings: view.settings,
+			facts: view.facts,
+			placement,
+			contextGauge: this.hud.widgets.contextGauge,
+		});
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);

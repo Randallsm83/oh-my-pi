@@ -92,7 +92,8 @@ describe("interactive extension suspension", () => {
 
 	const chat = () => transcriptText(mode.shell);
 
-	it("hides only the suspended extension's widgets and restores them on resume", async () => {
+	it("hides suspended widgets and gauge colors, ignoring late updates until resume", async () => {
+		const gauge = [{ tokens: 400, color: "accent" }];
 		let lateUpdate: (() => void) | undefined;
 		const {
 			runner,
@@ -102,9 +103,11 @@ describe("interactive extension suspension", () => {
 				pi.on("session_start", (_event, ctx) => {
 					ctx.ui.setWidget("above", ["SUSPEND ABOVE"]);
 					ctx.ui.setWidget("below", () => ({ render: () => ["SUSPEND BELOW"] }), { placement: "belowEditor" });
+					ctx.ui.setContextGauge?.(gauge);
 					lateUpdate = () => {
 						ctx.ui.setWidget("above", ["LATE UPDATE"]);
 						ctx.ui.setWidget("keep", undefined);
+						ctx.ui.setContextGauge?.(undefined);
 					};
 				}),
 			pi => pi.on("session_start", (_event, ctx) => ctx.ui.setWidget("keep", ["KEEP WIDGET"])),
@@ -113,9 +116,11 @@ describe("interactive extension suspension", () => {
 		const bothVisible = (rows: string[]) =>
 			has(rows, "SUSPEND ABOVE") && has(rows, "SUSPEND BELOW") && has(rows, "KEEP WIDGET");
 		await term.waitFor(bothVisible);
+		expect(mode.hud.widgets.contextGauge()).toEqual(gauge);
 
 		runner.setSuspendedExtensions(extension => extension === widget);
 		lateUpdate?.();
+		expect(mode.hud.widgets.contextGauge()).toBeUndefined();
 		await term.waitFor(
 			rows =>
 				!has(rows, "SUSPEND ABOVE") &&
@@ -126,6 +131,7 @@ describe("interactive extension suspension", () => {
 
 		runner.setSuspendedExtensions(() => false);
 		await term.waitFor(bothVisible);
+		expect(mode.hud.widgets.contextGauge()).toEqual(gauge);
 	});
 
 	it("stops drawing with them while suspended, and draws with them again on resume", async () => {

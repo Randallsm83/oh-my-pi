@@ -11,8 +11,8 @@
  *   status background, joined by the plain glyph of the configured separator
  *   (the theme's dot for the powerline styles), no caps.
  *
- * The gauge is a rule in the session accent up to the context share and in
- * the border color after it. With `contextLine: "embedded"` (default) the
+ * The gauge is a rule in the session accent (or category colors) up to
+ * the context share and in the border color after it. With `contextLine: "embedded"` (default) the
  * context segments leave the groups and the gauge carries their percent and
  * window labels; `annotated`/`embedded` also mark where background
  * compaction starts, where auto-compaction fires and, while a compaction is
@@ -25,10 +25,11 @@ import { fitStatus } from "@oh-my-pi/pi-tui/term/painters/status";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { isForegroundKey } from "@oh-my-pi/pi-tui/theme/schema";
 import { adjustHsv, formatNumber } from "@oh-my-pi/pi-utils";
 import type { StatusLineSeparatorStyle } from "../../../config/status-line-schema";
 import { sessionAccentHex } from "../../status/accent";
-import type { StatusContext } from "../../status/facts";
+import type { ContextGauge, StatusContext } from "../../status/facts";
 import { compactionMark } from "../../status/format";
 import type { StatusTopLook } from "../../status/status-line";
 import { plainSeparator } from "./status-line";
@@ -88,6 +89,32 @@ function windowLabelOf(context: StatusContext): string {
 function embeddedWidth(context: StatusContext): number {
 	const { percent } = context;
 	return (percent === null ? 0 : embeddedPercent(percent).length + 2) + windowLabelOf(context).length + 2;
+}
+
+interface GaugeRun {
+	end: number;
+	readonly color: string;
+}
+
+/** Round cumulative shares to rule cells, reserving one per category only when all fit. */
+function gaugeRuns(segments: ContextGauge, cells: number, theme: Theme, fallback: string): GaugeRun[] {
+	const runs: GaugeRun[] = [];
+	let total = 0;
+	for (const { tokens, color } of segments) {
+		if (!Number.isFinite(tokens) || tokens <= 0) continue;
+		total += tokens;
+		runs.push({ end: total, color: isForegroundKey(color) && theme.has(color) ? theme.fgSgr(color) : fallback });
+	}
+	if (!Number.isFinite(total)) return [];
+	const min = cells >= runs.length ? 1 : 0;
+	let previous = 0;
+	for (let i = 0; i < runs.length; i++) {
+		const run = runs[i]!;
+		const target = Math.round((run.end / total) * cells);
+		run.end = Math.min(cells - min * (runs.length - i - 1), Math.max(previous + min, target));
+		previous = run.end;
+	}
+	return runs;
 }
 
 /** The gauge rule of `width` cells between the groups. */
@@ -161,6 +188,18 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 	const dotted = theme.symbols.symbol("boxDotted.horizontal");
 	const percentEnd = percentStart >= 0 ? percentStart + percentLabel.length : -1;
 	const windowEnd = windowStart >= 0 ? windowStart + windowLabel.length : -1;
+	let runs: GaugeRun[] | undefined;
+	if (look.contextGauge) {
+		// Markers and an inset percent label occupy cells but never consume a category's share.
+		let cells = used;
+		if (thresholdAt >= 0 && thresholdAt < used) cells--;
+		if (speculationAt >= 0 && speculationAt < used) cells--;
+		if (shrinkAt >= 0 && shrinkAt < used) cells--;
+		if (percentStart >= 0 && percentStart < used) cells -= Math.min(used, percentEnd) - percentStart;
+		if (cells > 0) runs = gaugeRuns(look.contextGauge, cells, theme, lit);
+	}
+	let runIndex = 0;
+	let filled = 0;
 	let out = BG_DEFAULT;
 	let active = "";
 	let i = 0;
@@ -195,6 +234,15 @@ function gauge(look: StatusTopLook, width: number, embedded: boolean, cx: PaintC
 				text = windowLabel.slice(i - windowStart, end - windowStart);
 			} else {
 				color = i < used ? lit : unused;
+				if (runs && i < used) {
+					while (runs[runIndex]?.end === filled) runIndex++;
+					const run = runs[runIndex];
+					if (run) {
+						color = run.color;
+						end = Math.min(end, i + run.end - filled);
+						filled += end - i;
+					}
+				}
 				// Past the queued compaction's mark, the used share it cuts is dotted.
 				text = (i < used && shrinkAt >= 0 && i > shrinkAt ? dotted : rule).repeat(end - i);
 			}

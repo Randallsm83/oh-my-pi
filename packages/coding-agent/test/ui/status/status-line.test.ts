@@ -11,7 +11,7 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { SymbolPreset } from "@oh-my-pi/pi-tui/theme/schema";
 import { getSegmentGalleryEntries } from "../../../src/cli/gallery-fixtures/segments";
 import type { StatusLineSegmentId } from "../../../src/config/status-line-schema";
-import type { StatusFacts, StatusPlacement } from "../../../src/ui/status/facts";
+import type { ContextGauge, StatusFacts, StatusPlacement } from "../../../src/ui/status/facts";
 import { createStatusLine, StatusLine, statusSegs } from "../../../src/ui/status/status-line";
 import "../../../src/ui/styles/status";
 import { ensureTheme } from "../../../src/ui/theme/service";
@@ -248,6 +248,133 @@ test("the brand hides the profile when its segment opts out", () => {
 			expect(paintNode(env, bar, 40).rows.map(row => Bun.stripANSI(row).trim())).toEqual([brand]);
 		} finally {
 			dispose();
+		}
+	});
+});
+
+describe("embedded context gauge", () => {
+	const theme = loadThemeSync("dark", { symbolPreset: "unicode" });
+	const rule = theme.symbols.box.horizontal;
+	const green = theme.fgSgr("success");
+	const yellow = theme.fgSgr("warning");
+	const split = [
+		{ tokens: 1, color: "success" },
+		{ tokens: 3, color: "warning" },
+	];
+
+	function gaugePreview() {
+		return createRoot(dispose => {
+			const env = staticEnvironment(theme);
+			const settings = signal<StatusLineSettings>({
+				preset: "custom",
+				leftSegments: ["status"],
+				rightSegments: ["context_total"],
+				separator: "none",
+				sessionAccent: false,
+				contextLine: "embedded",
+			});
+			const facts = signal<StatusFacts>({
+				...corpusStatusFacts(),
+				hooks: ["x"],
+				context: { tokens: 50, window: 100, percent: 50 },
+			});
+			const contextGauge = signal<ContextGauge | undefined>(undefined);
+			const { preview } = createStatusLine({
+				settings,
+				facts,
+				contextGauge,
+				placement: () => ({ bar: "none", gap: false, autocomplete: false }),
+			});
+			const top = preview("top-border");
+			return {
+				settings,
+				facts,
+				contextGauge,
+				[Symbol.dispose]: dispose,
+				paint(width = 23) {
+					const { rows } = paintNode(env, top, width);
+					expect(rows).toHaveLength(1);
+					return rows[0]!;
+				},
+			};
+		});
+	}
+
+	test("the live split tints only the occupied rule and clearing restores the session gauge", () => {
+		using bar = gaugePreview();
+		const stock = bar.paint();
+		bar.contextGauge.set(split);
+		const row = bar.paint();
+		// 23 cells minus " x " and "100─" leaves 16, half occupied.
+		expect(row).toContain(`${green}${rule.repeat(2)}${yellow}${rule.repeat(6)}${theme.fgSgr("borderAccent")}50%`);
+		expect(row).toContain(`50%${theme.fgSgr("border")}${rule.repeat(5)}`);
+		expect(Bun.stripANSI(row)).toBe(Bun.stripANSI(stock));
+		bar.contextGauge.set(undefined);
+		expect(bar.paint()).toBe(stock);
+	});
+
+	test("ignores empty and invalid shares, keeping tiny shares when they fit", () => {
+		using bar = gaugePreview();
+		const stock = bar.paint();
+		bar.contextGauge.set([
+			{ tokens: 0, color: "success" },
+			{ tokens: -2, color: "success" },
+			{ tokens: Number.NaN, color: "success" },
+			{ tokens: Number.POSITIVE_INFINITY, color: "success" },
+			{ tokens: 1, color: "unknown" },
+			{ tokens: 1, color: "statusLineBg" },
+		]);
+		expect(bar.paint()).toBe(stock);
+		bar.contextGauge.set([
+			{ tokens: 99, color: "success" },
+			{ tokens: 0, color: "error" },
+			{ tokens: 1, color: "warning" },
+		]);
+		expect(bar.paint()).toContain(`${green}${rule.repeat(7)}${yellow}${rule}`);
+		expect(bar.paint(4)).toContain(`${green}${rule}`);
+	});
+
+	test("markers and overflow labels keep their positions, colors and priority across widths", () => {
+		using bar = gaugePreview();
+		const threshold = theme.symbols.symbol("context.compaction");
+		const speculation = theme.symbols.symbol("context.speculation");
+		for (const percent of [50, 125]) {
+			bar.facts.set({
+				...bar.facts(),
+				context: { tokens: percent, window: 100, percent },
+				compaction: { thresholdPercent: 75, speculationPercent: percent === 50 ? 25 : 75 },
+			});
+			for (const width of [4, 11, 23, 81]) {
+				bar.contextGauge.set(undefined);
+				const stock = Bun.stripANSI(bar.paint(width));
+				bar.contextGauge.set(split);
+				expect(Bun.stripANSI(bar.paint(width))).toBe(stock);
+			}
+			const row = bar.paint();
+			expect(row).toContain(threshold);
+			if (percent === 50) expect(row).toContain(`${theme.fgSgr("muted")}${speculation}`);
+			else {
+				expect(row).not.toContain(speculation);
+				expect(row).toContain(`${theme.fgSgr("error")}125%`);
+			}
+		}
+	});
+
+	test("the main split disappears during agent focus, unknown usage and non-embedded modes", () => {
+		using bar = gaugePreview();
+		const main = bar.facts();
+		bar.contextGauge.set([{ tokens: 1, color: "success" }]);
+		const colored = bar.paint();
+		expect(colored).toContain(`${green}${rule}`);
+		bar.facts.set({ ...main, focusedAgentId: "worker" });
+		expect(bar.paint()).not.toContain(`${green}${rule}`);
+		bar.facts.set({ ...main, context: { tokens: 0, window: 100, percent: null } });
+		expect(bar.paint()).not.toContain(`${green}${rule}`);
+		bar.facts.set(main);
+		expect(bar.paint()).toBe(colored);
+		for (const contextLine of ["annotated", "percentage", "off"] as const) {
+			bar.settings.set({ ...bar.settings(), contextLine });
+			expect(bar.paint()).not.toContain(`${green}${rule}`);
 		}
 	});
 });

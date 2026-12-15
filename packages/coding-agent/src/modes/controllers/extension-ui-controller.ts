@@ -279,6 +279,10 @@ export class ExtensionUiController {
 			refreshTranscript: ids => this.ctx.refreshTranscriptPresentation(new Set(ids)),
 			getLinkClicksAvailable: extensionLinkClicksAvailable,
 			setStatus: (key, text) => this.setHookStatus(key, text),
+			...(!this.ctx.shell.native() && {
+				setContextGauge: segments => this.ctx.hud.widgets.setContextGauge(segments),
+				setOwnedContextGauge: (owner, segments) => this.ctx.hud.widgets.setContextGauge(segments, owner),
+			}),
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
 			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),

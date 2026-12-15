@@ -109,6 +109,7 @@ describe("session teardown ordering", () => {
 			pi.on("session_start", (_event, ctx) => {
 				ctx.ui.setWidget("stale", ["stale-line"]);
 				ctx.ui.setWidget("replaced", ["old-replaced"]);
+				ctx.ui.setContextGauge?.([{ tokens: 120, color: "success" }]);
 				ctx.ui.onTerminalInput(data => {
 					oldSeen.push(data);
 					return undefined;
@@ -127,8 +128,10 @@ describe("session teardown ordering", () => {
 			h.term.type("a");
 			expect(oldSeen).toEqual(["a"]);
 			expect(h.mode.hud.widgets.above().map(entry => entry.key)).toEqual(["stale", "replaced"]);
+			expect(h.mode.hud.widgets.contextGauge()).toEqual([{ tokens: 120, color: "success" }]);
 
 			await h.mode.handleClearCommand();
+			expect(h.mode.hud.widgets.contextGauge()).toBeUndefined();
 
 			const widgets = h.mode.hud.widgets.above();
 			expect(widgets.map(entry => [entry.key, entry.content])).toEqual([
@@ -353,6 +356,7 @@ describe("session teardown ordering", () => {
 		const h = await createModeWithExtension(pi => {
 			pi.on("session_start", (_event, ctx) => {
 				ctx.ui.setWidget("outgoing", ["outgoing-line"]);
+				ctx.ui.setContextGauge?.([{ tokens: 250, color: "accent" }]);
 				ctx.ui.onTerminalInput(data => {
 					oldSeen.push(data);
 					return undefined;
@@ -360,6 +364,7 @@ describe("session teardown ordering", () => {
 			});
 			pi.on("session_switch", (_event, ctx) => {
 				ctx.ui.setWidget("incoming", ["incoming-line"]);
+				ctx.ui.setContextGauge?.([{ tokens: 300, color: "muted" }]);
 				ctx.ui.onTerminalInput(data => {
 					newSeen.push(data);
 					return undefined;
@@ -387,6 +392,7 @@ describe("session teardown ordering", () => {
 			await expect(h.session.switchSession(targetPath)).rejects.toThrow("late switch failure");
 
 			expect(h.mode.hud.widgets.above().map(entry => entry.key)).toEqual(["outgoing"]);
+			expect(h.mode.hud.widgets.contextGauge()).toEqual([{ tokens: 250, color: "accent" }]);
 			h.term.type("z");
 			expect(oldSeen).toEqual(["z"]);
 			expect(newSeen).toEqual([]);

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Terminal extensions can color the used portion of the embedded context gauge by category without adding a row to the prompt.
 - `/review` now assigns reviewers by risk, checks linked requirements, and challenges major findings. Use `--quick` or `--deep` to set depth and `--verify` to request targeted tests. GitLab reviews use the MR's exact revision for dependency context when available.
 - Added `bash.userShell` to run model-issued shell commands with the configured user shell, aliases, and functions.
 - Added `bash.color` to preserve command colors in shell output.

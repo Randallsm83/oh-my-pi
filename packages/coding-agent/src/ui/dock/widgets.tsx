@@ -18,6 +18,7 @@
  */
 import { type Accessor, computed, For, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import "../styles/dock";
+import type { ContextGauge } from "../status/facts";
 import { ansiSpans } from "../transcript/messages/spans";
 
 /** The rows escape hatch: old row renderers, drawn as a canvas. */
@@ -38,15 +39,33 @@ interface WidgetEntry {
 	readonly content: WidgetContent;
 }
 
+interface WidgetSnapshot {
+	readonly above: readonly WidgetEntry[];
+	readonly below: readonly WidgetEntry[];
+	readonly gauge: { readonly segments: ContextGauge; readonly owner?: string } | undefined;
+}
+
 /** The widgets on both sides of the editor; the extension UI controller feeds it. */
 export class HookWidgetsModel {
 	readonly #above = signal<readonly WidgetEntry[]>([]);
 	readonly #below = signal<readonly WidgetEntry[]>([]);
+	readonly #gauge = signal<WidgetSnapshot["gauge"]>(undefined);
 	readonly #isOwnerVisible = signal<((owner: string) => boolean) | undefined>(undefined);
 	/** Visible widgets above the editor, in registration order. */
 	readonly above = computed(() => this.#visible(this.#above()));
 	/** Visible widgets below the editor, in registration order. */
 	readonly below = computed(() => this.#visible(this.#below()));
+	readonly contextGauge = computed(() => {
+		const gauge = this.#gauge();
+		if (gauge?.owner !== undefined && this.#isOwnerVisible()?.(gauge.owner) === false) return undefined;
+		return gauge?.segments;
+	});
+
+	setContextGauge(segments: ContextGauge | undefined, owner?: string): void {
+		if (owner !== undefined && this.#isOwnerVisible.peek()?.(owner) === false) return;
+		if (!segments && this.#gauge.peek()?.owner !== owner) return;
+		this.#gauge.set(segments ? { segments, owner } : undefined);
+	}
 
 	/** Refresh widget visibility after the extension runner changes its active set. */
 	setOwnerVisibility(isVisible: (owner: string) => boolean): void {
@@ -85,17 +104,19 @@ export class HookWidgetsModel {
 	clear(): void {
 		this.#above.set([]);
 		this.#below.set([]);
+		this.#gauge.set(undefined);
 	}
 
 	/** Snapshot current widget lists so a rolled-back session switch can restore them. */
-	snapshot(): { above: readonly WidgetEntry[]; below: readonly WidgetEntry[] } {
-		return { above: this.#above.peek(), below: this.#below.peek() };
+	snapshot(): WidgetSnapshot {
+		return { above: this.#above.peek(), below: this.#below.peek(), gauge: this.#gauge.peek() };
 	}
 
 	/** Restore a previously snapshotted widget state, discarding entries added since. */
-	restore(snapshot: { above: readonly WidgetEntry[]; below: readonly WidgetEntry[] }): void {
+	restore(snapshot: WidgetSnapshot): void {
 		this.#above.set(snapshot.above);
 		this.#below.set(snapshot.below);
+		this.#gauge.set(snapshot.gauge);
 	}
 }
 

@@ -72,6 +72,9 @@ export interface StatusUsage {
 	readonly aiu?: AiuTotals;
 }
 
+/** Ordered theme colors weighted by token count within the used part of the context gauge. */
+export type ContextGauge = readonly { readonly tokens: number; readonly color: string }[];
+
 /** Context-window occupancy. */
 export interface StatusContext {
 	readonly tokens: number;

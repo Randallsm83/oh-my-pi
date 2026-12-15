@@ -95,6 +95,7 @@ describe("collab guest extension turn guard", () => {
 		const ctx = {
 			session: agentSession,
 			sessionManager,
+			shell: { native: () => false },
 			collabGuest: {} as CollabGuestLink,
 			showStatus: (message: string) => statuses.push(message),
 			showError: (message: string) => errors.push(message),

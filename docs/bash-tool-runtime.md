@@ -223,6 +223,10 @@ At most two interpreters wait at a time; one unused for 10 minutes exits.
 
 At each call, the executor loads settings shell config (`shell`, `env`, optional `prefix`) and runs `applyDirenvPreflight()`.
 
+`OMP_SHELL_PRIVATE_ENV` lists whitespace-separated variable names to exclude from shell inheritance. The values stay in omp's host process, not in the embedded session, its snapshots, or the environment passed on to named services. A project can supply a different value for the same name. Copying the host value does not count as an override.
+
+A launcher can grant its managed zsh startup a subset of those names for one run via `OMP_SHELL_ZSH_ENV`. This requires `OMP_AGENT_SHELL=1`, an external shell matching the absolute path in `OMP_SHELL_PRIVATE_ZSH`, and the launcher's absolute `ZDOTDIR`. Redirecting `ZDOTDIR` disables the grant. Explicit project values win. The startup script must remove the export attribute from variables it wants to keep out of child processes.
+
 Unless `bash.direnv` is `"off"`, preflight attempts to load the cwd's direnv/devenv changes within `bash.direnvLoadTimeoutMs`, additionally bounded by a positive command timeout. Direnv-provided variables are merged below explicit caller `env`; safe variables removed by direnv are prepended as `unset -v ...`. ACP-terminal and PTY routes run the same preflight before their backend; the non-PTY executor runs it internally. Every `BashTool` route passes the session identity (`PI_SESSION_ID`, and `PI_SESSION_FILE` as an absolute path or empty when unpersisted) and the call's `PI_TOOL_CALL_ID` as caller `env`, read with the session ID when the call starts; it is not part of the shell session key, so it never starts a new shell.
 
 Preflight uses the embedded direnv builtin, even when `PI_DISABLE_UUTILS_BUILTINS` disables utilities in the command shell. It reads `.envrc` (or `.env` with `load_dotenv = true` in `direnv.toml`) without looking for `direnv` on `PATH`. The builtin honors direnv's XDG allow and deny files and configured whitelists; an explicit deny wins. As in [upstream direnv](https://github.com/direnv/direnv/blob/master/internal/cmd/rc.go), `whitelist.prefix` matches a string prefix; end it with `/` to trust only a directory's contents. Manage approvals with `direnv allow` and `direnv deny` in the embedded shell or a regular direnv installation.
@@ -281,7 +285,7 @@ Behavior highlights:
 - `esc` while running kills the PTY session,
 - terminal resize propagates to PTY (`session.resize(cols, rows)`).
 
-Unlike the non-PTY engine, the interactive PTY path does **not** apply the non-interactive hardening. The Rust side starts from the process's native environment and applies the env it is handed as overrides; Bun's `process.env` writes never reach that base, so the PTY is handed the shell spawn environment (`getShellConfig().env`) minus its non-interactive guards (`GIT_EDITOR`, `GPG_TTY`, `CI`) and `NO_COLOR`, then a real `TERM=xterm-256color` so editors, pagers, and TUIs behave like a normal terminal, then the direnv values, which win over both. A key left out keeps the inherited value.
+An interactive tool PTY starts from the session shell's exports, including direnv changes. It drops non-interactive guards still set to their default values and supplies `TERM=xterm-256color` and `OMP_AGENT_SHELL=1` if absent. The native PTY strips Git repository-location overrides and names listed in `OMP_SHELL_PRIVATE_ENV` from the inherited environment before applying these exports. An omitted key inherits its host value only if it survived that filtering.
 
 PTY output is normalized (`CRLF`/`CR` to `LF`, `sanitizeText`) and written into `OutputSink`, including artifact spill support.
 

@@ -62,6 +62,7 @@ Session env behavior:
 - `ShellRunOptions.env` / one-shot `env` is command-scoped: exported for the command, and every named variable is restored afterwards.
 - `PATH` is merged specially on Windows with case-insensitive dedupe.
 - Host and forwarded session environments omit Git repository-location overrides (`GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`), so Git rediscovers the repository from cwd. Explicit command-scoped `env` can supply them again.
+- Before sourcing a snapshot, `Shell` removes names listed in `OMP_SHELL_PRIVATE_ENV` from the merged host and session environment. It uses the session's list if supplied, otherwise the host's. Command-scoped `env` can still set those names. One-shot `executeShell()` does not automatically apply the host's list.
 - Windows-only path enrichment (`crates/shell/src/windows.rs`) appends discovered Git-for-Windows paths when present and not already included.
 - `snapshotPath`, when present, is sourced during session creation with stdout/stderr/stdin wired to null files.
 
@@ -199,7 +200,7 @@ Concurrency guard:
    - other shells get `-lc`.
 - `startArgv()` passes each argument to the program unchanged (Windows quotes each for `CommandLineToArgvW`); the program is looked up on the child environment's `PATH` (plus `PATHEXT` on Windows).
 - A missing or non-directory `cwd` falls back to `HOME` (`USERPROFILE` on Windows).
-- PTY commands inherit the process environment after stripping Git repository-location overrides; explicit PTY `env` values can add them back.
+- PTY commands inherit the process environment minus Git repository-location overrides and names listed in either the host's or the caller's `OMP_SHELL_PRIVATE_ENV`. Explicit PTY `env` values apply after filtering and can add them back.
 - Default size is `120x40`; dimensions are clamped (`cols 20..400`, `rows 5..200`) on start and resize.
 - `write(data: string)` sends the string's UTF-8 bytes to PTY stdin.
 - `resize()` sends a control message and clamps dimensions again.

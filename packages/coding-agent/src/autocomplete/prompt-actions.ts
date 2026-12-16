@@ -292,7 +292,8 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 			const modelMention = await this.#modelMentionSuggestions(textBeforeCursor, signal, onPartial);
 			if (modelMention) return modelMention;
 		}
-		if (this.#isInSlashCommandArguments(lines, cursorLine, textBeforeCursor)) {
+		const slash = this.#slashArgument(lines, cursorLine, textBeforeCursor);
+		if (slash && acceptsArguments(slash.command)) {
 			const argumentSuggestions = await this.#baseProvider.getSuggestions(
 				lines,
 				cursorLine,
@@ -307,8 +308,18 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 			// GitHub references and internal URLs while keeping prompt-action
 			// tokens such as `#copy` literal.
 			const githubRefSuggestions = getGithubRefSuggestions(textBeforeCursor);
-			if (githubRefSuggestions) return githubRefSuggestions;
-			return getInternalUrlSuggestions(textBeforeCursor, undefined, signal, this.#internalUrlCaller);
+			if (!githubRefSuggestions) {
+				return getInternalUrlSuggestions(textBeforeCursor, undefined, signal, this.#internalUrlCaller);
+			}
+			// Both review modes accept #N as a target, but not the unqualified pr://N.
+			if (
+				githubRefSuggestions.prefix.startsWith("#") &&
+				(slash.command.name === "review" ||
+					(slash.command.name === "annotate" && /^\s*code-review\s/.test(slash.argument)))
+			) {
+				for (const item of githubRefSuggestions.items) item.requireSelectionOnEnter = true;
+			}
+			return githubRefSuggestions;
 		}
 
 		const githubRefSuggestions = getGithubRefSuggestions(textBeforeCursor);

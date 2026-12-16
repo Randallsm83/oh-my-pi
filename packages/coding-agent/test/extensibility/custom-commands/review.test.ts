@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { PromptActionAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/prompt-actions";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AnnotateCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/command";
 import { ReviewCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review";
 import type { CustomCommandAPI } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
 import type { HookCommandContext } from "@oh-my-pi/pi-coding-agent/extensibility/hooks/types";
@@ -204,28 +205,49 @@ describe("ReviewCommand", () => {
 	});
 
 	function reviewProvider() {
-		const review = command(tmpDir);
+		const commands = [command(tmpDir), new AnnotateCommand({ cwd: tmpDir } as unknown as CustomCommandAPI)];
 		return new PromptActionAutocompleteProvider(
-			[{ name: review.name, getArgumentCompletions: prefix => review.getArgumentCompletions(prefix, tmpDir) }],
+			commands.map(cmd => ({
+				name: cmd.name,
+				getArgumentCompletions: (prefix: string) => cmd.getArgumentCompletions(prefix, tmpDir),
+			})),
 			tmpDir,
 			[],
 		);
 	}
 
-	it.each(["/review ", "/review #7 ", "/review --quick ", "/review --quick --"])(
-		"submits %p without picking a flag",
-		async line => {
-			const sent: string[] = [];
-			const composer = createRoot(
-				() => new Composer({ autocomplete: reviewProvider(), onSubmit: text => sent.push(text) }),
-			);
-			typeKeys(composer, line);
-			await settle();
-			expect(composer.completing()).toBe(true);
-			typeKeys(composer, "\r");
-			expect(sent).toEqual([line]);
-		},
-	);
+	it.each([
+		"/review ",
+		"/review #7",
+		"/review --deep . #123",
+		"/annotate code-review #7",
+		"/review #7 ",
+		"/review --quick ",
+		"/review --quick --",
+	])("submits %p without accepting the highlighted suggestion", async line => {
+		const sent: string[] = [];
+		const composer = createRoot(
+			() => new Composer({ autocomplete: reviewProvider(), onSubmit: text => sent.push(text) }),
+		);
+		typeKeys(composer, line);
+		await settle();
+		expect(composer.completing()).toBe(true);
+		typeKeys(composer, "\r");
+		expect(sent).toEqual([line]);
+	});
+
+	it.each([
+		{ line: "/review #7", keys: ["\t"], expected: "/review pr://7 " },
+		{ line: "/review #7", keys: ["\x1b[B", "\r"], expected: "/review issue://7 " },
+		{ line: "/review issue #7", keys: ["\r"], expected: "/review issue://7 " },
+		{ line: "see #7", keys: ["\r"], expected: "see pr://7 " },
+	])("keeps reference completion for $line with $keys", async ({ line, keys, expected }) => {
+		const composer = createRoot(() => new Composer({ autocomplete: reviewProvider() }));
+		typeKeys(composer, line);
+		await settle();
+		typeKeys(composer, ...keys);
+		expect(composer.expandedText()).toBe(expected);
+	});
 
 	it("accepts a flag with Tab after a numeric target and a double dash", async () => {
 		const composer = createRoot(() => new Composer({ autocomplete: reviewProvider() }));

@@ -4,6 +4,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { replaceTabs, truncateToWidth } from "../../../../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../../../utils/render-utils";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { AutocompleteItem } from "../../../../autocomplete/autocomplete";
 import { findScopedSettings } from "../../../../config/settings";
 import type { CustomCommand, CustomCommandAPI } from "../../../../extensibility/custom-commands/types";
 import type { HookCommandContext } from "../../../../extensibility/hooks/types";
@@ -15,6 +16,7 @@ import { ghApiHostArgs, parseRepoRef } from "../../../../tools/gh-common";
 import * as glab from "../../../../tools/glab-mr";
 import { resolveToCwd } from "../../../../tools/path-utils";
 import { listDirectChildRepos } from "../../../../utils/active-repo-context";
+import { parseCommandArgs } from "../../../../utils/command-args";
 import { github } from "../../../../utils/github";
 import { gitlab } from "../../../../utils/gitlab";
 import { buildReviewPrompt, type ReviewOptions } from "./prompt";
@@ -178,15 +180,16 @@ export function formatReviewRefLabel(ref: ReviewPrRef): string {
 	return ref.forge === "gitlab" ? `MR ${ref.repo}!${ref.number}` : `PR ${ref.repo}#${ref.number}`;
 }
 
+class ReviewArgumentError extends Error {}
+
 /**
  * A leading path that is an existing directory names the checkout; any other
  * leading path (`./src/auth.ts …`) stays instruction text. Only the next
  * argument may be a `#N`/`!N` number or `owner/repo#N`, so prose citing a
  * related PR keeps its meaning; full URLs and `pr://`/`mr://` still match
- * anywhere. Throws when a number cannot be resolved.
+ * anywhere. Leave numeric targets unresolved so Tab never contacts a forge.
  */
-export async function resolveReviewRequest(args: string[], sessionCwd: string): Promise<ReviewRequest> {
-	const rest = [...args];
+async function parseReviewArguments(rest: string[], sessionCwd: string) {
 	const options: ReviewOptions = { depth: "auto", verify: false };
 	let literal = false;
 	// Only consume options at argument boundaries. Mentioning --verify in prose must not opt in.
@@ -198,7 +201,7 @@ export async function resolveReviewRequest(args: string[], sessionCwd: string): 
 			else if (arg === "--quick" || arg === "--deep") {
 				const depth = arg === "--quick" ? "quick" : "deep";
 				if (options.depth !== "auto" && options.depth !== depth) {
-					throw new Error("Choose either --quick or --deep, not both.");
+					throw new ReviewArgumentError("Choose either --quick or --deep, not both.");
 				}
 				options.depth = depth;
 			} else return;
@@ -219,18 +222,10 @@ export async function resolveReviewRequest(args: string[], sessionCwd: string): 
 	let prRef: ReviewPrRef | undefined;
 	const numberMatch = !literal && rest[0] !== undefined ? CHANGE_NUMBER_PATTERN.exec(rest[0]) : null;
 	const number = numberMatch ? parsePositivePrNumber(numberMatch[2]) : undefined;
-	if (numberMatch && number !== undefined) {
+	const shorthand = numberMatch && number !== undefined ? { raw: numberMatch[0], number } : undefined;
+	if (shorthand) {
 		rest.shift();
 		consumeOptions();
-		try {
-			prRef =
-				numberMatch[1] === "!"
-					? mrNumberRef(await glab.resolveDefaultGitlabProjectMemoized(cwd), number)
-					: prNumberRef(await gh.resolveDefaultRepoMemoized(cwd), number);
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			throw new Error(`Cannot resolve ${numberMatch[0]} in ${pickerText(shortenPath(cwd))}: ${message}`);
-		}
 	} else if (!literal) {
 		// `owner/repo#N` counts only first; URL and scheme refs count anywhere before `--`.
 		for (const [i, arg] of rest.entries()) {
@@ -240,7 +235,7 @@ export async function resolveReviewRequest(args: string[], sessionCwd: string): 
 			}
 			const ref = parseReviewPrRef(arg);
 			if (!ref && arg.startsWith("mr://")) {
-				throw new Error(
+				throw new ReviewArgumentError(
 					"Invalid mr:// target. Use a fully qualified MR URL and supply both full SHAs when pinning a diff.",
 				);
 			}
@@ -251,7 +246,24 @@ export async function resolveReviewRequest(args: string[], sessionCwd: string): 
 			break;
 		}
 	}
-	return { cwd, prRef, extraInstructions: rest.join(" "), ...options };
+	return { cwd, prRef, shorthand, literal, options };
+}
+
+export async function resolveReviewRequest(args: string[], sessionCwd: string): Promise<ReviewRequest> {
+	const rest = [...args];
+	const { cwd, prRef, shorthand, options } = await parseReviewArguments(rest, sessionCwd);
+	const request = { cwd, prRef, extraInstructions: rest.join(" "), ...options };
+	if (shorthand) {
+		try {
+			request.prRef = shorthand.raw.startsWith("!")
+				? mrNumberRef(await glab.resolveDefaultGitlabProjectMemoized(cwd), shorthand.number)
+				: prNumberRef(await gh.resolveDefaultRepoMemoized(cwd), shorthand.number);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			throw new Error(`Cannot resolve ${shorthand.raw} in ${pickerText(shortenPath(cwd))}: ${message}`);
+		}
+	}
+	return request;
 }
 
 function extractReviewPrRefsFromText(text: string): ReviewPrRef[] {
@@ -670,11 +682,40 @@ export function liveCommandCwd(api: CustomCommandAPI, ctx: HookCommandContext): 
 	return ctx.sessionManager?.getCwd?.() || api.cwd;
 }
 
+const REVIEW_FLAGS = [
+	{ label: "--quick", description: "Start with one reviewer" },
+	{ label: "--deep", description: "Start with four reviewers" },
+	{ label: "--verify", description: "Request targeted regression tests" },
+];
+
 export class ReviewCommand implements CustomCommand {
 	name = "review";
 	description = "Review changes [--quick | --deep] [--verify] [dir] [PR | MR | #N | !N] [focus]";
 
 	constructor(private readonly api: CustomCommandAPI) {}
+
+	async getArgumentCompletions(argumentPrefix: string, cwd: string): Promise<AutocompleteItem[] | null> {
+		const start = Math.max(argumentPrefix.lastIndexOf(" "), argumentPrefix.lastIndexOf("\t")) + 1;
+		const word = argumentPrefix.slice(start);
+		if (word && !word.startsWith("-")) return null;
+
+		// The editor replaces the whole argument string. Keep earlier quotes and spacing verbatim.
+		const before = argumentPrefix.slice(0, start);
+		const rest = parseCommandArgs(before);
+		let parsed;
+		try {
+			parsed = await parseReviewArguments(rest, cwd);
+		} catch (error) {
+			if (error instanceof ReviewArgumentError) return null;
+			throw error;
+		}
+		if (parsed.literal || rest.length) return null;
+		const { depth, verify } = parsed.options;
+		const matches = REVIEW_FLAGS.filter(
+			flag => flag.label.startsWith(word) && (flag.label === "--verify" ? !verify : depth === "auto"),
+		).map(flag => ({ ...flag, value: `${before}${flag.label} `, requireSelectionOnEnter: !word || word === "--" }));
+		return matches.length ? matches : null;
+	}
 
 	async execute(args: string[], ctx: HookCommandContext): Promise<string | undefined> {
 		const sessionCwd = liveCommandCwd(this.api, ctx);

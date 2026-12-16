@@ -2237,8 +2237,9 @@ export class Composer {
 			open.prefix.trimEnd() !== "" &&
 			value.trimEnd() === open.prefix.trimEnd() &&
 			!item.hint?.replace(/\[[^\]]*]/g, "").includes("<");
+		const browsing = !open.chosen && (item.descriptionMatch || item.requireSelectionOnEnter);
 		// A pending refresh can leave old rows on screen. Never apply one to different text.
-		if (open.revision !== this.#revision || (enter && ((!open.chosen && item.descriptionMatch) || typedArg))) {
+		if (open.revision !== this.#revision || (enter && (browsing || typedArg))) {
 			this.#closeCompletion();
 			if (enter && !item.inlineAction) this.submit();
 			return;

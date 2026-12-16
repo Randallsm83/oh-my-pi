@@ -142,6 +142,8 @@ export interface AutocompleteItem {
 	 * user moved the selection onto it.
 	 */
 	descriptionMatch?: boolean;
+	/** Suggest an optional argument without taking over Enter until the user moves the selection. */
+	requireSelectionOnEnter?: boolean;
 }
 
 type Awaitable<T> = T | Promise<T>;

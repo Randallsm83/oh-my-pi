@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type 
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { PromptActionAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/prompt-actions";
 import { Settings, withActiveSettings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ReviewCommand } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review";
 import type { CustomCommandAPI } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/types";
@@ -17,9 +18,13 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import type { VcsGitRepo, VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { createRoot } from "@oh-my-pi/pi-tui";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
+import { Composer } from "../../../src/ui/composer";
 import { resourceText } from "../../helpers/resource-text";
+import { typeKeys } from "../../helpers/tcodingagen30-composer";
+import { settle } from "../../ui/composer/harness";
 
 const fileDiff = (file: string, from = "old", to = "new") =>
 	`diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n-${from}\n+${to}\n`;
@@ -174,6 +179,75 @@ describe("ReviewCommand", () => {
 		const menu = selects.find(call => call.title === "Review Mode")?.options ?? [];
 		return { result, selects, notices, editors, menu };
 	}
+
+	it("offers only matching flags that can still be added to the review", async () => {
+		const review = command(tmpDir);
+		const repo = spyOn(gh, "resolveDefaultRepoMemoized").mockRejectedValue(new Error("offline"));
+		const project = spyOn(glab, "resolveDefaultGitlabProjectMemoized").mockRejectedValue(new Error("offline"));
+		const labels = async (prefix: string) =>
+			(await review.getArgumentCompletions(prefix, tmpDir))?.map(item => item.label) ?? [];
+		expect(await labels("")).toEqual(["--quick", "--deep", "--verify"]);
+		expect(await labels("--d")).toEqual(["--deep"]);
+		expect(await labels("--quick ")).toEqual(["--verify"]);
+		expect(await labels("--deep acme/app#8 --")).toEqual(["--verify"]);
+		expect(await labels("--verify #7 ")).toEqual(["--quick", "--deep"]);
+		expect(await labels("!7 --q")).toEqual(["--quick"]);
+		expect(repo).not.toHaveBeenCalled();
+		expect(project).not.toHaveBeenCalled();
+		expect(await labels("--verify --quick ")).toEqual([]);
+		expect(await labels("--deep --q")).toEqual([]);
+		expect(await labels("--quick --deep ")).toEqual([]);
+		expect(await labels("mr://invalid --")).toEqual([]);
+		expect(await labels("-- --v")).toEqual([]);
+		expect(await labels("check --v")).toEqual([]);
+		expect(await labels("./missing.ts --v")).toEqual([]);
+	});
+
+	function reviewProvider() {
+		const review = command(tmpDir);
+		return new PromptActionAutocompleteProvider(
+			[{ name: review.name, getArgumentCompletions: prefix => review.getArgumentCompletions(prefix, tmpDir) }],
+			tmpDir,
+			[],
+		);
+	}
+
+	it.each(["/review ", "/review #7 ", "/review --quick ", "/review --quick --"])(
+		"submits %p without picking a flag",
+		async line => {
+			const sent: string[] = [];
+			const composer = createRoot(
+				() => new Composer({ autocomplete: reviewProvider(), onSubmit: text => sent.push(text) }),
+			);
+			typeKeys(composer, line);
+			await settle();
+			expect(composer.completing()).toBe(true);
+			typeKeys(composer, "\r");
+			expect(sent).toEqual([line]);
+		},
+	);
+
+	it("accepts a flag with Tab after a numeric target and a double dash", async () => {
+		const composer = createRoot(() => new Composer({ autocomplete: reviewProvider() }));
+		typeKeys(composer, "/review #7 --quick --");
+		await settle();
+		typeKeys(composer, "\t");
+		expect(composer.text()).toBe("/review #7 --quick --verify ");
+	});
+
+	it("keeps path completion and preserves quoted directories, spacing and targets when accepting a flag", async () => {
+		await fs.mkdir(path.join(tmpDir, "patch set"));
+		const provider = reviewProvider();
+		const pathLine = "/review ./pa";
+		const paths = await provider.getSuggestions([pathLine], 0, pathLine.length);
+		expect(paths?.items.map(item => item.label)).toContain("patch set/");
+
+		const line = '/review --deep  "./patch set" !7 --v';
+		const result = await provider.getSuggestions([line], 0, line.length);
+		expect(result?.items.map(item => item.label)).toEqual(["--verify"]);
+		const applied = provider.applyCompletion([line], 0, line.length, result!.items[0]!, result!.prefix);
+		expect(applied.lines).toEqual(['/review --deep  "./patch set" !7 --verify ']);
+	});
 
 	it("keeps quick review static, including literal flags in focus text", async () => {
 		mockPrDiff(fileDiff("billing.ts", "charge(total);", "charge(total * 2);"));

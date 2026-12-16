@@ -6,6 +6,7 @@
 
 - Terminal extensions can color the used portion of the embedded context gauge by category without adding a row to the prompt.
 - `/review` now assigns reviewers by risk, checks linked requirements, and challenges major findings. Use `--quick` or `--deep` to set depth and `--verify` to request targeted tests. GitLab reviews use the MR's exact revision for dependency context when available.
+- Tab in `/review` suggests `--quick`, `--deep`, and `--verify` without repeating flags or offering conflicting review depths.
 - Added `bash.userShell` to run model-issued shell commands with the configured user shell, aliases, and functions.
 - Added `bash.color` to preserve command colors in shell output.
 - Added `OMP_SHELL_PRIVATE_ENV` to keep selected host variables out of shell commands and services. A launcher can grant a subset to its managed zsh bootstrap with `OMP_SHELL_PRIVATE_ZSH`, `ZDOTDIR` and `OMP_SHELL_ZSH_ENV`. Explicit project values still take precedence.

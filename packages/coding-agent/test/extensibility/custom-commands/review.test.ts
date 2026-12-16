@@ -209,7 +209,8 @@ describe("ReviewCommand", () => {
 		return new PromptActionAutocompleteProvider(
 			commands.map(cmd => ({
 				name: cmd.name,
-				getArgumentCompletions: (prefix: string) => cmd.getArgumentCompletions(prefix, tmpDir),
+				getArgumentCompletions: (prefix: string, suffix?: string) =>
+					cmd.getArgumentCompletions(prefix, tmpDir, suffix),
 			})),
 			tmpDir,
 			[],
@@ -255,6 +256,27 @@ describe("ReviewCommand", () => {
 		await settle();
 		typeKeys(composer, "\t");
 		expect(composer.text()).toBe("/review #7 --quick --verify ");
+	});
+
+	it("inserts only the compatible flag before an existing depth and target", async () => {
+		const composer = createRoot(() => new Composer({ text: "/review --deep #7", autocomplete: reviewProvider() }));
+		composer.setCursor("/review ".length);
+		typeKeys(composer, "\t");
+		await settle();
+		typeKeys(composer, "\t");
+		expect(composer.text()).toBe("/review --verify --deep #7");
+	});
+
+	it("checks flags after the caret without treating focus text as options", async () => {
+		const provider = reviewProvider();
+		const flags = async (prefix: string, suffix: string) => {
+			const result = await provider.getSuggestions([prefix + suffix], 0, prefix.length);
+			return result?.items.map(item => item.label) ?? [];
+		};
+		expect(await flags("/review ", "#7 --verify")).toEqual(["--quick", "--deep"]);
+		expect(await flags("/review --q", " #7 --deep")).toEqual([]);
+		expect(await flags("/review --d", "eep #7")).toEqual([]);
+		expect(await flags("/review --quick ", "#7 -- --verify")).toEqual(["--verify"]);
 	});
 
 	it("keeps path completion and preserves quoted directories, spacing and targets when accepting a flag", async () => {

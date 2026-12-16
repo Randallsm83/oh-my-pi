@@ -177,9 +177,8 @@ export interface SlashCommand {
 	modelArgument?: boolean;
 	/** Dynamic display-only description for slash-command autocomplete. Must be synchronous and side-effect free. */
 	getAutocompleteDescription?: () => string | undefined;
-	// Function to get argument completions for this command
-	// Returns null if no argument completion is available
-	getArgumentCompletions?(argumentPrefix: string): Awaitable<AutocompleteItem[] | null>;
+	/** Complete the prefix; text after the caret stays in place when the user accepts a suggestion. */
+	getArgumentCompletions?(argumentPrefix: string, argumentSuffix?: string): Awaitable<AutocompleteItem[] | null>;
 	/** Reviewed subcommand rows to run when picked in a draft. Never executes the typed argument text. */
 	getInlineArgumentCompletions?(argumentPrefix: string): AutocompleteItem[] | null;
 	/** Return inline hint text for the current argument state (shown as dim ghost text after cursor) */
@@ -633,7 +632,10 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 					"getArgumentCompletions" in command &&
 					command.getArgumentCompletions
 				) {
-					const argumentSuggestions = await command.getArgumentCompletions(argumentText);
+					const argumentSuggestions = await command.getArgumentCompletions(
+						argumentText,
+						currentLine.slice(cursorCol),
+					);
 					if (Array.isArray(argumentSuggestions) && argumentSuggestions.length > 0) {
 						return {
 							items: argumentSuggestions,

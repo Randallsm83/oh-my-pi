@@ -694,26 +694,35 @@ export class ReviewCommand implements CustomCommand {
 
 	constructor(private readonly api: CustomCommandAPI) {}
 
-	async getArgumentCompletions(argumentPrefix: string, cwd: string): Promise<AutocompleteItem[] | null> {
+	async getArgumentCompletions(
+		argumentPrefix: string,
+		cwd: string,
+		argumentSuffix = "",
+	): Promise<AutocompleteItem[] | null> {
 		const start = Math.max(argumentPrefix.lastIndexOf(" "), argumentPrefix.lastIndexOf("\t")) + 1;
 		const word = argumentPrefix.slice(start);
-		if (word && !word.startsWith("-")) return null;
+		if (word && (!word.startsWith("-") || /^\S/.test(argumentSuffix))) return null;
 
-		// The editor replaces the whole argument string. Keep earlier quotes and spacing verbatim.
+		// The editor replaces only the prefix. Keep earlier quotes and spacing verbatim.
 		const before = argumentPrefix.slice(0, start);
 		const rest = parseCommandArgs(before);
 		let parsed;
 		try {
 			parsed = await parseReviewArguments(rest, cwd);
+			if (parsed.literal || rest.length) return null;
+			// Keep the insertion point before any focus text, but count options on either side.
+			if (argumentSuffix.includes("--")) {
+				parsed = await parseReviewArguments(parseCommandArgs(before + argumentSuffix), cwd);
+			}
 		} catch (error) {
 			if (error instanceof ReviewArgumentError) return null;
 			throw error;
 		}
-		if (parsed.literal || rest.length) return null;
 		const { depth, verify } = parsed.options;
+		const space = /^\s/.test(argumentSuffix) ? "" : " ";
 		const matches = REVIEW_FLAGS.filter(
 			flag => flag.label.startsWith(word) && (flag.label === "--verify" ? !verify : depth === "auto"),
-		).map(flag => ({ ...flag, value: `${before}${flag.label} `, requireSelectionOnEnter: !word || word === "--" }));
+		).map(flag => ({ ...flag, value: before + flag.label + space, requireSelectionOnEnter: !word || word === "--" }));
 		return matches.length ? matches : null;
 	}
 

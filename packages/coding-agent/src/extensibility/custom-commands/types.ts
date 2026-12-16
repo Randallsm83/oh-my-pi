@@ -92,10 +92,12 @@ export interface CustomCommand {
 	/**
 	 * Optional argument completions shown in the slash-command autocomplete UI.
 	 * @param cwd - Live session working directory (follows /move and /wt)
+	 * @param argumentSuffix - Text after the caret, preserved when applying a completion
 	 */
 	getArgumentCompletions?(
 		argumentPrefix: string,
 		cwd: string,
+		argumentSuffix?: string,
 	): Promise<AutocompleteItem[] | null> | AutocompleteItem[] | null;
 	/**
 	 * Execute the command.

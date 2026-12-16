@@ -2892,7 +2892,8 @@ export class InteractiveMode implements InteractiveModeContext {
 				name: loaded.command.name,
 				description: `${loaded.command.description} (${loaded.source})`,
 				...slashIconFields(loaded.path.startsWith("mcp:") ? "mcp" : "prompt"),
-				getArgumentCompletions: complete && (prefix => complete(prefix, this.sessionManager.getCwd())),
+				getArgumentCompletions:
+					complete && ((prefix, suffix) => complete(prefix, this.sessionManager.getCwd(), suffix)),
 			};
 		});
 		this.skillCommands.clear();

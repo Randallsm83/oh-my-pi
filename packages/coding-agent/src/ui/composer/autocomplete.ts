@@ -32,7 +32,7 @@ import {
 } from "../../autocomplete/tokens";
 
 /** One proposal. */
-export interface AutocompleteItem extends Pick<LiveItem, "inlineAction"> {
+export interface AutocompleteItem extends Pick<LiveItem, "inlineAction" | "requireSelectionOnEnter"> {
 	/** What the provider inserts (and the popup item's key). */
 	readonly value: string;
 	readonly label?: string;

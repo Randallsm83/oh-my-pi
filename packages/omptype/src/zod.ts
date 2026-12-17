@@ -41,7 +41,10 @@ export type ZodLikeSafeParseResult<Out> =
 	| { success: false; error: { message: string; issues: ZodLikeIssue[] } };
 
 /** A callable omptype schema carrying the Zod-v4-style fluent surface. */
-export interface ZodLikeSchema<out Out> extends Type<Out, unknown> {
+export type ZodLikeSchema<Out> = Type<Out, unknown> & ZodMethods<Out>;
+
+// Keep Type as an intersection member so tool schemas use its declared output variance.
+interface ZodMethods<out Out> {
 	readonly _output: Out;
 	/** @internal Used while composing object property IR. */
 	readonly isOptional: boolean;
@@ -57,7 +60,7 @@ export interface ZodLikeSchema<out Out> extends Type<Out, unknown> {
 	optional(): ZodLikeSchema<Out | undefined> & OptionalSchemaMarker;
 	nullable(): ZodLikeSchema<Out | null>;
 	default(value: Exclude<Out, undefined> | (() => Exclude<Out, undefined>)): ZodLikeSchema<Exclude<Out, undefined>>;
-	describe(description: string): ZodLikeSchema<Out>;
+	describe(description: string): this;
 	refine(predicate: (value: Out) => unknown, messageOrOptions?: string | RefineOptions): ZodLikeSchema<Out>;
 	superRefine(refinement: (value: Out, ctx: SuperRefineContext) => void): ZodLikeSchema<Out>;
 	trim(): ZodLikeSchema<Out>;

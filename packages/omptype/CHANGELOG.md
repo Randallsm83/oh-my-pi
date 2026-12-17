@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Extension tools can use typed `pi.zod` schemas without a cast, and `.describe()` keeps optional fields optional in TypeScript.
+
 ## [19.4.2] - 2026-12-03
 
 ### Changed

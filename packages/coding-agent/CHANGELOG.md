@@ -24,6 +24,7 @@
 
 ### Fixed
 
+- Automatic session title changes now refresh the icon and short code instead of keeping the original topic. Manually named sessions stay unchanged.
 - Enter submits `/review #123` and `/annotate code-review #123` without replacing the PR number with a GitHub link.
 - Fixed file-specific language server requests and write diagnostics starting in the parent workspace instead of the target Git repository, including through Windows junctions.
 - Fixed ovnfs checkouts for isolated tasks and `/wt` when a Windows repository is opened through a mounted folder.

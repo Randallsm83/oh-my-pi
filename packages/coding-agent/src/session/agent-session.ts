@@ -15151,9 +15151,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (trigger === "drift" && !((await this.#titleDrifted()) && this.#titleRefreshable(sessionId, trigger))) return;
 		const context = this.#buildReplanTitleContext();
 		if (!context) return;
-		const retitled = await this.#retitle(context);
-		if (!retitled) return;
-		// A session first named without a card (a subagent, a title-model title) gets one here.
+		const retitled = await this.generateTitle(context);
+		if (!retitled || !this.#titleRefreshable(sessionId, trigger)) return;
+		// Keep a stable card only while the generated text still matches its subject.
+		const current = this.sessionName;
+		if (current && splitCardTitle(current)?.title === retitled) return;
 		const title = this.#cardsAutoTitles() ? await this.#cardTitle(retitled) : retitled;
 		if (!this.#titleRefreshable(sessionId, trigger) || title === this.sessionName) return;
 		const setSessionName = this.sessionManager.setSessionName as SetSessionNameWithTrigger;

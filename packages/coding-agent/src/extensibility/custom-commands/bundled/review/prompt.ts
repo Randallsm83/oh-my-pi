@@ -11,6 +11,9 @@ const LARGE_DIFF_FILE_LIMIT = 20;
 export interface ReviewOptions {
 	depth: ReviewDepth;
 	verify: boolean;
+	/** Explicit focus is scoped unless the operator also requests a full comparison. */
+	scoped?: boolean;
+	previous?: string;
 }
 
 export interface FormatCodeReviewAnnotationsOptions {
@@ -107,7 +110,7 @@ export function buildCodeReviewFeedback(
 	return review ? buildReviewPrompt(target, formatted, options) : formatted;
 }
 
-function exceedsInlineDiffLimit(target: ResolvedReviewTarget): boolean {
+export function exceedsInlineDiffLimit(target: ResolvedReviewTarget): boolean {
 	return target.rawDiff.length > LARGE_DIFF_CHARACTER_LIMIT || target.snapshot.files.length > LARGE_DIFF_FILE_LIMIT;
 }
 
@@ -124,17 +127,20 @@ export function assertReviewablePatchSize(target: ResolvedReviewTarget): void {
 export function buildReviewPrompt(
 	source: ResolvedReviewTarget | { kind: "headless" | "custom"; repository?: string },
 	additionalInstructions?: string,
-	{ depth, verify }: ReviewOptions = { depth: "auto", verify: false },
+	{ depth, verify, scoped }: ReviewOptions = { depth: "auto", verify: false },
+	evidenceOnly = false,
 ): string {
 	const target = "snapshot" in source ? source : undefined;
 	if (target) assertReviewablePatchSize(target);
-	const { assignments, reasons } = planReview(target?.snapshot, depth);
+	const plan = evidenceOnly ? undefined : planReview(target?.snapshot, depth);
 	const common = {
 		repository: source.repository,
 		depth: depth === "auto" ? "Automatic" : depth === "quick" ? "Quick" : "Deep",
-		agentCount: assignments.length,
-		assignments,
-		reasons: reasons.join("; "),
+		evidenceOnly,
+		scoped: scoped ?? Boolean(additionalInstructions?.trim()),
+		agentCount: plan?.assignments.length,
+		assignments: plan?.assignments,
+		reasons: plan?.reasons.join("; "),
 		verify,
 		additionalInstructions: additionalInstructions?.trim(),
 	};
@@ -149,13 +155,17 @@ export function buildReviewPrompt(
 	const skipDiff = exceedsInlineDiffLimit(target);
 	const linesPerFile = skipDiff ? Math.max(5, Math.floor(100 / target.snapshot.files.length)) : 0;
 	const mr = target.mr;
-	const unpinnedMr = target.prDiffUrl?.startsWith("mr://") && !mr;
+	const unpinnedMr =
+		(target.prDiffUrl?.startsWith("mr://") && !mr) ||
+		(evidenceOnly && target.prDiffUrl?.startsWith("pr://") && !target.prDiffQuery);
 	const prDiffUrl = unpinnedMr ? undefined : target.prDiffUrl;
 	const prDiffQuery = target.prDiffQuery ?? "";
 	const files = target.snapshot.files.map(file => renderReviewPromptFile(file, linesPerFile, prDiffUrl, prDiffQuery));
 	return prompt.render(reviewRequestTemplate, {
 		...common,
-		mode: target.mode,
+		mode: target.local
+			? `${target.mode} (${target.local.baseSha ?? "root"} → ${target.local.headSha}). Use these exact commits for dependency reads and verification.`
+			: target.mode,
 		hasDiff: true,
 		files,
 		excluded: target.snapshot.excluded,

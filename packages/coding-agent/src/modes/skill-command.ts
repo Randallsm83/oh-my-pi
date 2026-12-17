@@ -154,6 +154,7 @@ export async function submitCliPrompt(
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
+		onPromptAdmitted?: () => void;
 	} = {},
 ): Promise<void> {
 	const { commandStart = 0, ...promptOptions } = options;
@@ -164,8 +165,14 @@ export async function submitCliPrompt(
 		options.images,
 		text.slice(0, commandStart),
 	);
-	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
-	else await ctx.session.prompt(text, promptOptions);
+	if (built) {
+		await ctx.session.promptCustomMessage(built.message, built.options);
+	} else if (commandStart > 0 && /^\/(?:review|annotate\s+code-review)(?:\s|$)/.test(text)) {
+		// A pasted patch or pipe may contain a command; only CLI-authored text can launch reviewers.
+		await ctx.session.prompt(text, { ...promptOptions, runCommands: false });
+	} else {
+		await ctx.session.prompt(text, promptOptions);
+	}
 }
 
 /** Invoke a registered `/skill:<name>` command as a user-attributed custom message. */

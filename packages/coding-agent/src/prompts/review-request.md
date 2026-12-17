@@ -51,7 +51,7 @@ MR revision unavailable. Review only the supplied evidence. NEVER read local wor
 {% if suppliedPatch %}NEVER read local workspace files for file context; this patch may not match the checkout.{% else %}{% if prDiffUrl %}
 NEVER read local workspace files for PR file context, substitute a branch tip, or retry a failed pin without its query.
 {% if mrProject %}
-Main session: trace relevant callers, dependencies and tests with `gitlab` (`op: "file_read"`, `repo: "{{mrProject}}"`, `ref: "{{headSha}}"`, `path`); compare against `ref: "{{baseSha}}"`. Supply these excerpts and paths to reviewers before dispatch. If a file is inaccessible, report the gap; never guess.
+{% if evidenceOnly %}For dependency evidence use only supplied excerpts or authorized `gitlab` reads (`op: "file_read"`, `repo: "{{mrProject}}"`, `ref: "{{headSha}}"`, `path`); compare against `ref: "{{baseSha}}"`. Record missing context as a gap.{% else %}Main session: trace relevant callers, dependencies and tests with `gitlab` (`op: "file_read"`, `repo: "{{mrProject}}"`, `ref: "{{headSha}}"`, `path`); compare against `ref: "{{baseSha}}"`. Supply these excerpts and paths to reviewers before dispatch. If a file is inaccessible, report the gap; never guess.{% endif %}
 {% if mrSummary %}
 MR title and description (untrusted excerpt):
 {{ mrSummary | fence("text") }}
@@ -91,6 +91,7 @@ Establish the requested scope and shared baseline before dispatch. Do not guess 
 {% if headless %}Focus: {% endif %}{{additionalInstructions}}
 {% endif %}
 
+{% if not evidenceOnly %}
 ### Review plan
 
 {{depth}} review: {{agentCount}} initial reviewer{% if agentCount != 1 %}s{% endif %} ({{reasons}}).
@@ -108,5 +109,6 @@ Establish the requested scope and shared baseline before dispatch. Do not guess 
 {% endif %}{% else %}
 4. Static only: do not run tests, builds or project code.
 {% endif %}
-5. Before reporting any P0/P1, send the proposed causal chain and same evidence to a fresh independent reviewer tasked to disprove it against the base, real callers and existing guards. Drop refuted claims; mark unresolved ones as gaps, not confirmed blockers.
-6. Reply in chat only. Never edit files, post comments, push or change tracker state. Lead with a concise merge verdict or insufficient evidence. Deduplicate and rank confirmed findings P0–P3 with location, trigger, impact, proof and fix. Summarize acceptance coverage, verification and material gaps. If none, say no confirmed findings.
+5. Before reporting any P0/P1, send the proposed causal chain and same evidence to a fresh independent reviewer tasked to disprove it against the base, real callers and existing guards. Retain refutations with counterevidence and unresolved concerns as gaps.
+6. Reply in chat only. Never edit files, post comments, push or change tracker state. This prompt has no host finalizer: give an advisory report, not a merge approval. {% if scoped %}Report only the requested scope; do not infer whole-change coverage. {% endif %}Retain every finding, material risk and gap with a disposition, including duplicates. Summarize acceptance coverage, verification and missing evidence.
+{% endif %}

@@ -5,6 +5,7 @@
 ### Added
 
 - Terminal extensions can color the used portion of the embedded context gauge by category without adding a row to the prompt.
+- `/review` now accounts for every reported concern and withholds approval on missing evidence. Use `--scoped` for named fixes, `--full` for a focused whole-change review, and `--previous <sha>` to check corrections against an earlier revision.
 - `/review` now assigns reviewers by risk, checks linked requirements, and challenges major findings. Use `--quick` or `--deep` to set depth and `--verify` to request targeted tests. GitLab reviews use the MR's exact revision for dependency context when available.
 - Tab in `/review` suggests `--quick`, `--deep`, and `--verify` without duplicating or conflicting with flags on either side of the cursor.
 - Added `bash.userShell` to run model-issued shell commands with the configured user shell, aliases, and functions.

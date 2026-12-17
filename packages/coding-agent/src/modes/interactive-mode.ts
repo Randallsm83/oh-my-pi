@@ -3777,7 +3777,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * shortcut), leaving the press to stop the turn the ordinary way.
 	 */
 	restoreUnstartedTurn(beforeAbort?: () => void): boolean {
-		if (this.focusedAgentId || this.collabGuest) return false;
+		if (this.focusedAgentId || this.collabGuest || this.session.isReviewRunning) return false;
 		if (!this.session.isStreaming || !this.#awaitingFirstOutput()) return false;
 		beforeAbort?.();
 		void this.#selectorController.restoreUnstartedTurn();

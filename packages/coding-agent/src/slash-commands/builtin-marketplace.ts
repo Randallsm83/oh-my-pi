@@ -17,7 +17,10 @@ import type { SlashCommandSpec } from "./types";
 async function loadMarketplaceHelper() {
 	return await import("./helpers/marketplace-manager");
 }
-async function loadPluginManager() {
+export async function loadMarketplaceModule() {
+	return await import("../extensibility/plugins/marketplace");
+}
+export async function loadPluginManager() {
 	return (await import("../extensibility/plugins")).PluginManager;
 }
 
@@ -58,6 +61,7 @@ function marketplaceHelp(tui: boolean): string {
 		"  /marketplace uninstall <name@marketplace>  Uninstall a plugin",
 		"  /marketplace installed                     List installed plugins",
 		"  /marketplace upgrade [name@marketplace]    Upgrade plugin(s)",
+		"  install accepts --force. Install, uninstall, and upgrade accept --scope user|project.",
 		"",
 		"Quick start:",
 		`  ${QUICK_START}`,
@@ -223,13 +227,17 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 		subcommands: subcommands({
 			add: ["Add a marketplace source", "<source>"],
 			remove: ["Remove a marketplace source", "<name>"],
+			rm: ["Alias for remove", "<name>"],
 			update: ["Update marketplace catalog(s)", "[name]"],
 			list: "List configured marketplaces",
 			discover: ["Browse available plugins", "[marketplace]"],
-			install: ["Install a plugin (interactive browser if no args)", "[--force] [name@marketplace]"],
-			uninstall: ["Uninstall a plugin (selector if no args)", "[name@marketplace]"],
+			install: [
+				"Install a plugin (interactive browser if no args)",
+				"[--force] [--scope user|project] [name@marketplace]",
+			],
+			uninstall: ["Uninstall a plugin (selector if no args)", "[--scope user|project] [name@marketplace]"],
 			installed: "List installed marketplace plugins",
-			upgrade: ["Upgrade outdated plugins", "[name@marketplace]"],
+			upgrade: ["Upgrade outdated plugins", "[--scope user|project] [name@marketplace]"],
 			help: "Show usage guide",
 		}),
 		allowArgs: true,
@@ -276,7 +284,7 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 				getMarketplacesRegistryPath,
 				getPluginsCacheDir,
 				MarketplaceManager,
-			} = await import("../extensibility/plugins/marketplace");
+			} = await loadMarketplaceModule();
 			const mgr = new MarketplaceManager({
 				marketplacesRegistryPath: getMarketplacesRegistryPath(),
 				installedRegistryPath: getInstalledPluginsRegistryPath(),
@@ -302,8 +310,8 @@ export const BUILTIN_MARKETPLACE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec>
 		acpInputHint: "[list|enable|disable]",
 		subcommands: subcommands({
 			list: "List all installed plugins (npm + marketplace)",
-			enable: ["Enable an installed plugin", "<plugin>"],
-			disable: ["Disable an installed plugin", "<plugin>"],
+			enable: ["Enable an installed plugin", "[--scope user|project] <plugin>"],
+			disable: ["Disable an installed plugin", "[--scope user|project] <plugin>"],
 		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {

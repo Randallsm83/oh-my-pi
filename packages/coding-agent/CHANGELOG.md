@@ -8,6 +8,7 @@
 - `/review` now accounts for every reported concern and withholds approval on missing evidence. Use `--scoped` for named fixes, `--full` for a focused whole-change review, and `--previous <sha>` to check corrections against an earlier revision.
 - `/review` now assigns reviewers by risk, checks linked requirements, and challenges major findings. Use `--quick` or `--deep` to set depth and `--verify` to request targeted tests. GitLab reviews use the MR's exact revision for dependency context when available.
 - Tab in `/review` suggests `--quick`, `--deep`, and `--verify` without duplicating or conflicting with flags on either side of the cursor.
+- Tab now completes nested slash commands, flags, and local targets such as tools, sessions, models, and Git refs. `/annotate code-review` offers the same flags as `/review`.
 - Added `bash.userShell` to run model-issued shell commands with the configured user shell, aliases, and functions.
 - Added `bash.color` to preserve command colors in shell output.
 - Added `OMP_SHELL_PRIVATE_ENV` to keep selected host variables out of shell commands and services. A launcher can grant a subset to its managed zsh bootstrap with `OMP_SHELL_PRIVATE_ZSH`, `ZDOTDIR` and `OMP_SHELL_ZSH_ENV`. Explicit project values still take precedence.

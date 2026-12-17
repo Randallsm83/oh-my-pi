@@ -4,6 +4,7 @@ import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
 import type { InteractiveModeContext } from "../modes/types";
 import type { AgentSession } from "../session/agent-session";
+import { argumentInput, type ArgumentCompleter } from "./argument-completion";
 import { BUILTIN_COLLABORATION_SLASH_COMMANDS } from "./builtin-collaboration";
 import { BUILTIN_COMMIT_SLASH_COMMANDS } from "./builtin-commit";
 import {
@@ -26,6 +27,11 @@ import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./buil
 import { BUILTIN_MODE_SLASH_COMMANDS } from "./builtin-modes";
 import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
+import { connectionArguments } from "./connection-arguments";
+import { fixedArguments } from "./fixed-arguments";
+import { navigationArguments } from "./navigation-arguments";
+import { pluginArguments } from "./plugin-arguments";
+import { sessionArguments } from "./session-arguments";
 import { parseSlashCommand } from "./helpers/parse";
 import { isSubagentCommand } from "./subagent-commands";
 import type {
@@ -43,11 +49,20 @@ export type { BuiltinSlashCommand, SubcommandDef } from "./types";
 export type BuiltinSlashCommandRuntime = TuiSlashCommandRuntime;
 
 export interface TuiBuiltinSlashCommand
-	extends BuiltinSlashCommand, Pick<SlashCommand, "runInline" | "getInlineArgumentCompletions"> {
-	getArgumentCompletions?: (prefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
+	extends
+		BuiltinSlashCommand,
+		Pick<SlashCommand, "runInline" | "getInlineArgumentCompletions" | "getArgumentCompletions"> {
 	getInlineHint?: (argumentText: string) => string | null;
 	getAutocompleteDescription?: () => string | undefined;
 }
+
+const argumentCompleters: Record<string, ArgumentCompleter> = {
+	...fixedArguments,
+	...connectionArguments,
+	...navigationArguments,
+	...pluginArguments,
+	...sessionArguments,
+};
 
 const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_MODE_SLASH_COMMANDS,
@@ -111,7 +126,7 @@ function materializeTuiBuiltinSlashCommand(
 		materialized.getArgumentCompletions = buildReloadArgumentCompletions(subcommands, runtime);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands);
 	} else if (subcommands) {
-		const options = { optional: cmd.subcommandOptional };
+		const options = { optional: cmd.subcommandOptional, submitted: true };
 		materialized.getArgumentCompletions = buildArgumentCompletions(subcommands, options);
 		materialized.getInlineHint = buildSubcommandInlineHint(subcommands, options);
 	} else {
@@ -125,6 +140,21 @@ function materializeTuiBuiltinSlashCommand(
 						: undefined;
 		if (complete) materialized.getArgumentCompletions = complete;
 		if (inlineHint) materialized.getInlineHint = buildStaticInlineHint(inlineHint);
+	}
+	const complete = argumentCompleters[cmd.name];
+	if (complete) {
+		const primary = materialized.getArgumentCompletions;
+		materialized.getArgumentCompletions = async (prefix, suffix = "") => {
+			const choices = await primary?.(prefix, suffix);
+			if (choices && cmd.name !== "prewalk") return choices;
+			const input = argumentInput(prefix, suffix, runtime);
+			input.subcommands = subcommands;
+			const extra = await complete(input);
+			if (!choices) return extra;
+			// Prewalk accepts a model in the same slot as its optional verbs.
+			for (const choice of choices) choice.requireSelectionOnEnter = true;
+			return extra ? [...choices, ...extra] : choices;
+		};
 	}
 	if (runtime && cmd.getTuiAutocompleteDescription) {
 		materialized.getAutocompleteDescription = () => cmd.getTuiAutocompleteDescription?.(runtime);

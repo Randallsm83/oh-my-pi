@@ -432,6 +432,8 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: subcommands({
 			list: "List scheduled prompts",
 			cancel: ["Cancel a scheduled prompt", "<id>|all"],
+			reset: ["Send a prompt when the current provider's rate limit resets", "<prompt>"],
+			limit: ["Alias for reset", "<prompt>"],
 		}),
 		subcommandOptional: true,
 		allowArgs: true,
@@ -460,6 +462,8 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			done: ["Mark task/phase/all completed (fuzzy-matched)", "[<task|phase>]"],
 			drop: ["Mark task/phase/all abandoned (fuzzy-matched)", "[<task|phase>]"],
 			rm: ["Remove task/phase/all (fuzzy-matched)", "[<task|phase>]"],
+			help: "Show todo command usage",
+			"?": "Show todo command usage",
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {

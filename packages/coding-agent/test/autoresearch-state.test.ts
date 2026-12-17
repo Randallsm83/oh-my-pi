@@ -302,7 +302,7 @@ function commandHarness(cwd: string, dirty = false) {
 	const notifications: Array<{ message: string; type?: string }> = [];
 	const widgetUpdates: string[] = [];
 	const handlers = new Set<string>();
-	const commands = new Map<string, RegisteredCommand["handler"]>();
+	const commands = new Map<string, RegisteredCommand>();
 	const shortcuts = new Map<string, (ctx: ExtensionCommandContext) => Promise<void> | void>();
 	const noop = () => {};
 
@@ -332,7 +332,7 @@ function commandHarness(cwd: string, dirty = false) {
 	createAutoresearchExtension({
 		appendEntry: noop,
 		on: (event: string) => handlers.add(event),
-		registerCommand: (name: string, command: RegisteredCommand) => commands.set(name, command.handler),
+		registerCommand: (name: string, command: RegisteredCommand) => commands.set(name, command),
 		registerShortcut: (
 			key: string,
 			{ handler }: { handler: (ctx: ExtensionCommandContext) => Promise<void> | void },
@@ -352,7 +352,8 @@ function commandHarness(cwd: string, dirty = false) {
 		},
 	} as unknown as ExtensionCommandContext;
 	return {
-		invoke: (args = "") => commands.get("autoresearch")!(args, ctx),
+		invoke: (args = "") => commands.get("autoresearch")!.handler(args, ctx),
+		complete: commands.get("autoresearch")!.getArgumentCompletions!,
 		toggle: () => shortcuts.get("ctrl+x")!(ctx),
 		branch: () => branch,
 		sentMessages,
@@ -372,6 +373,21 @@ describe("autoresearch slash command", () => {
 		delete process.env.OMP_AUTORESEARCH_DB_DIR;
 		closeAllAutoresearchStorages();
 		dbDir.removeSync();
+	});
+
+	it("offers clear tree options without selecting a reset on Enter or changing a goal", () => {
+		using dir = makeTempDir();
+		const { complete } = commandHarness(dir.path());
+		expect(complete("cl")).toMatchObject([{ value: "clear ", requireSelectionOnEnter: true }]);
+		expect(complete("clear ")).toMatchObject([
+			{ value: "clear --keep-tree ", requireSelectionOnEnter: true },
+			{ value: "clear --reset-tree ", requireSelectionOnEnter: true },
+		]);
+		expect(complete("clear  --r", " ")?.map(item => item.value)).toEqual(["clear  --reset-tree"]);
+		expect(complete("clear --keep-tree --")).toBeNull();
+		expect(complete("clear --k", " --reset-tree")).toBeNull();
+		expect(complete("clear --r", "eset-tree")).toBeNull();
+		expect(complete("improve clear --")).toBeNull();
 	});
 
 	it("activates a bare command without prompting and lets Ctrl+X redraw before the first result", async () => {

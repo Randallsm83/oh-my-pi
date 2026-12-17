@@ -42,6 +42,11 @@ export function findLeadingSlashCommandStart(text: string): number | null {
 	return text.length - trimmed.length;
 }
 
+/** `/force:tool` takes an argument; `skill:` and other namespaced commands do not split here. */
+export function slashArgumentSeparator(commandText: string): number {
+	return commandText.startsWith("/force:") ? "/force".length : commandText.indexOf(" ");
+}
+
 export function findTrailingSlashCommandStart(text: string): number | null {
 	const match = /(?:^|\s)\/([^\s/]*)$/.exec(text);
 	if (!match || match.index === undefined) return null;

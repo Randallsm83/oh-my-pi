@@ -30,6 +30,14 @@ import type { ExperimentResult } from "./tool-details";
 
 const EXPERIMENT_TOOL_NAMES = ["init_experiment", "run_experiment", "log_experiment", "update_notes"];
 const EXPERIMENT_TOOLS = new Set(EXPERIMENT_TOOL_NAMES);
+const AUTORESEARCH_ACTIONS = [
+	{ label: "off", description: "Leave autoresearch mode" },
+	{ label: "clear", description: "Close the active session and reset the worktree on autoresearch branches" },
+];
+const CLEAR_OPTIONS = [
+	{ label: "--keep-tree", description: "Close the session without resetting the worktree" },
+	{ label: "--reset-tree", description: "Reset to baseline and clean untracked files even on other branches" },
+];
 
 export const createAutoresearchExtension: ExtensionFactory = api => {
 	const runtimeStore = createRuntimeStore();
@@ -129,20 +137,21 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 
 	api.registerCommand("autoresearch", {
 		description: "Toggle builtin autoresearch mode, or pass off / clear, or a goal message.",
-		getArgumentCompletions(argumentPrefix: string): AutocompleteItem[] | null {
-			if (argumentPrefix.includes(" ")) return null;
-			const normalized = argumentPrefix.trim().toLowerCase();
-			if (normalized.length === 0) return null;
-			const completions: AutocompleteItem[] = [
-				{ label: "off", value: "off", description: "Leave autoresearch mode" },
-				{
-					label: "clear",
-					value: "clear",
-					description: "Reset worktree to baseline and close the active session",
-				},
-			];
-			const filtered = completions.filter(item => item.label.startsWith(normalized));
-			return filtered.length > 0 ? filtered : null;
+		getArgumentCompletions(argumentPrefix: string, argumentSuffix = ""): AutocompleteItem[] | null {
+			// Clear accepts just one tree policy. Never complete into another token or a goal.
+			if (/\S/.test(argumentSuffix)) return null;
+			const before = argumentPrefix.match(/^\s*clear \s*/)?.[0] ?? "";
+			const word = argumentPrefix.slice(before.length).toLowerCase();
+			if (!before && !word) return null;
+			const choices = before ? CLEAR_OPTIONS : AUTORESEARCH_ACTIONS;
+			const items = choices
+				.filter(item => item.label.startsWith(word))
+				.map(item => ({
+					...item,
+					value: before + item.label + (argumentSuffix ? "" : " "),
+					requireSelectionOnEnter: true,
+				}));
+			return items.length ? items : null;
 		},
 		async handler(args, ctx): Promise<void> {
 			const trimmed = args.trim();

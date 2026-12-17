@@ -15,6 +15,7 @@ import {
 	hasPromptTextBeforeSlash,
 	isDirectoryCompletionValue,
 	SKILL_NAMESPACE,
+	slashArgumentSeparator,
 	subsequenceMatch,
 } from "./tokens";
 
@@ -590,7 +591,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			!hasPromptTextBeforeSlash(lines, cursorLine, textBeforeCursor, leadingSlashStart)
 		) {
 			const commandText = textBeforeCursor.slice(leadingSlashStart);
-			const spaceIndex = commandText.indexOf(" ");
+			const spaceIndex = slashArgumentSeparator(commandText);
 
 			if (spaceIndex === -1) {
 				// No space yet - complete command names
@@ -795,7 +796,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			}
 			// This is a file attachment completion
 			const isDirectory = isDirectoryCompletionValue(item.value);
-			const suffix = isDirectory ? "" : " ";
+			const suffix = isDirectory || item.value.endsWith(" ") || /^\s/.test(afterCursor) ? "" : " ";
 			const newLine = `${beforePrefix + item.value}${suffix}${afterCursor}`;
 			const newLines = [...lines];
 			newLines[cursorLine] = newLine;
@@ -1251,7 +1252,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 		const slashStart = findLeadingSlashCommandStart(textBeforeCursor);
 		if (slashStart === null) return null;
 		const commandText = textBeforeCursor.slice(slashStart);
-		if (commandText.includes(" ")) return null; // Only complete command name, not args
+		if (slashArgumentSeparator(commandText) !== -1) return null;
 
 		const lowerPrefix = commandText.slice(1).toLowerCase();
 		const matches = this.#submittedSlashCompletions(lowerPrefix);

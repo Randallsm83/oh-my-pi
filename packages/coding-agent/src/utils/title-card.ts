@@ -3,9 +3,9 @@
  * tests`), the form Tern heads parked panes with. The card is part of the title
  * string itself, so everything that shows a session title (terminal title, the
  * `/resume` picker, listings) shows it; {@link splitCardTitle} takes one apart
- * where a piece is needed. A regenerated title keeps the session's card
- * ({@link keepTitleCard}); a title named without one can get a card of its own
- * from a card reply ({@link parseCardReply}).
+ * where a piece is needed. An argument-less `/rename` keeps the session's
+ * card ({@link keepTitleCard}); an automatic refresh can request a fresh
+ * card for the new subject ({@link parseCardReply}).
  */
 import type { TitleIcons } from "./title-settings";
 import { normalizeGeneratedTitle } from "../tiny/text";
@@ -189,11 +189,9 @@ export function splitCardTitle(title: string): CardTitleParts | undefined {
 
 /**
  * `title` headed by the card of the session's `current` title, if it has one.
- * The title model names no card when it regenerates a session's title (replan
- * refresh, argument-less `/rename`), and a card terminal indexes the session by
- * its card, so the card carries over. A card the new title brings anyway (a
- * custom `TITLE_SYSTEM.md`, a model ignoring the prompt) yields to the current
- * one rather than nesting under it.
+ * An argument-less `/rename` retains the identifier of a parked session.
+ * A card the new title brings anyway yields to the current one rather than
+ * nesting under it.
  */
 export function keepTitleCard(current: string | undefined, title: string): string {
 	const card = current ? splitCardTitle(current) : undefined;

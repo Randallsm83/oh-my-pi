@@ -244,13 +244,24 @@ describe("AgentSession eager todo enforcement", () => {
 		expect(userId.session_id).not.toBe(session.sessionId);
 	});
 
-	it("keeps a card title's icon and code when a replan refreshes it", async () => {
-		// Tern indexes parked panes by the card; the title model names none, so the refresh must carry it over.
+	it("replaces the old topic's icon and code when a replan changes the title", async () => {
 		await createSession({ "title.refreshOnReplan": true });
 		await session.setSessionName("🧪 FLAKY: Fix flaky park tests", "auto");
-		mockTitles("Stabilize park test timing");
+		mockTitles("Replan parser diagnostics", "🔍 PARSE");
 
-		await replan("🧪 FLAKY: Stabilize park test timing");
+		await replan("🔍 PARSE: Replan parser diagnostics");
+	});
+
+	it("does not pay for a new card when a replan names the same topic identically", async () => {
+		await createSession({ "title.refreshOnReplan": true });
+		const title = "🔍 PARSE: Replan parser diagnostics";
+		await session.setSessionName(title, "auto");
+		const requests = mockTitles("Replan parser diagnostics", "🧪 TEST");
+
+		await replan();
+
+		expect(requests).toHaveBeenCalledTimes(1);
+		expect(session.sessionName).toBe(title);
 	});
 
 	it("refreshes and cards todo-init titles for a subagent focusable in an interactive host", async () => {
@@ -358,6 +369,17 @@ describe("AgentSession eager todo enforcement", () => {
 
 			for (let i = 0; i < 10; i++) await session.prompt(`release step ${i}: draft the notes`);
 			expect(driftSpy).not.toHaveBeenCalled();
+		});
+
+		it("drops the old topic after drift even when the new card is invalid", async () => {
+			await autoTitled({ "title.refreshAfterPrompts": 1, "title.icons": "emoji" });
+			await session.setSessionName("🔍 PARSE: Fix parser recovery", "auto");
+			vi.spyOn(titleDriftClassifier, "classifyTitleDrift").mockResolvedValue(true);
+			mockTitles("Ship release notes", "invalid");
+
+			const applied = waitForSessionName("Ship release notes");
+			await session.prompt("publish the release notes to the changelog");
+			await applied;
 		});
 
 		it("adds a missing card when the refresh regenerates the current plain title", async () => {

@@ -518,23 +518,34 @@ Navigation uses the `tui.select.*` bindings: up/down select and scroll, confirm 
 
 ## 15) Bundled command note: `/review`
 
-`/review` does not run a reviewer itself. It builds a prompt and returns it to the main session, which then calls the `task` tool with `agent: "reviewer"`. The reviewer is an ordinary task agent, so discovery, model routing, and spawn limits follow [Task agent discovery](./task-agent-discovery.md).
+`/review` runs the review and writes its report directly to the session. Reviewer discovery, model selection and spawn policy use [Task agent discovery](./task-agent-discovery.md). The parent model does not rewrite the verdict. Prompt-only integrations without a review runner produce advisory feedback, not approval.
 
-**Target.** `/review [--quick | --deep] [--verify] [<dir>] [<ref> | #N | !N] [instructions]`. Flags can precede the directory or ref, or immediately follow either. `/review !123 --deep --verify` asks for a specialized review plus targeted tests. After focus text begins, flags are literal; `--` starts literal focus text.
+**Target.** `/review [--quick | --deep] [--verify] [--scoped | --full] [--previous <sha>] [<dir>] [<ref> | #N | !N] [instructions]`. Flags can precede the directory or ref, or immediately follow either. After focus text begins, flags are literal; `--` starts literal focus text.
+
+Focus text or annotations limit the verdict to the requested scope unless you give `--full`. `/review !123 --scoped --previous <full-sha>` checks corrections from the earlier head. Without `--scoped` or focus, `--previous` also reviews the complete base-to-current change. An unavailable comparison cannot pass. Use `--full` to keep both comparisons when providing focus text.
 
 A ref is a GitHub PR URL, `pr://owner/repo/N`, `owner/repo#N`, a GitLab MR URL, or a fully qualified `mr://host/group/project/iid`; it needs no checkout, and the remaining words become extra instructions. URL and scheme refs count anywhere before `--`; `owner/repo#N` only in the leading position, so prose citing a related PR stays an instruction. A leading path (`.`, `..`, `~`, absolute, or starting with one of those plus a separator) that is an existing directory names the review checkout instead of the session cwd; any other path stays instruction text. Directly after it (or first, without one), `#N` is a GitHub PR and `!N` a GitLab MR in that checkout's repository; later `#N` text stays an instruction.
 
 **Menu.** Without a ref, an interactive session opens a Review Mode menu: up to three PRs or MRs mentioned in the conversation, a base branch, uncommitted changes, a specific commit, a specific open PR or MR, and custom instructions (the last only when no extra instructions were given). The open PR/MR picker searches the forge as you type (from two characters, after a pause), loads further pages through **Load more…**, and offers `#N`/`!N` or a pasted PR/MR reference directly. When the checkout is outside any repository, the local and open-PR choices first ask for one of its direct child repositories. A local review whose checkout differs from the session cwd names the repository root in the prompt, because diff paths are relative to it and reviewer tasks start in the session cwd. Without a UI or ref, the review covers recent changes.
 
-**Depth.** Automatic review considers substantive changes, affected files and signals such as billing, persistent state, retries and API contracts. `--quick` requests one initial reviewer. `--deep` requests correctness, regression, test and architecture reviews. Large changes can split correctness across file groups, up to 16 initial reviewers total. Diffs over 50,000 characters or 20 files use previews and per-file reads.
+**Depth.** Automatic review considers substantive changes, affected files and risks such as billing, persistent state, retries and API contracts. `--quick` starts with one reviewer. `--deep` requests correctness, regression, test and architecture coverage. Large reviews can split correctness by file group. Deep, broad and high-risk reviews also require an independent omission check, reusing the regression assignment where possible. It sees the path inventory before seeing any findings. Even `--quick` cannot skip a required omission check.
 
-**Evidence.** The main session gathers linked requirements and asks a fresh reviewer to challenge P0/P1 findings. GitLab dependency reads use the MR head and base SHAs, not the session checkout. MR diff links with `?base=<sha>&head=<sha>` fail if the revision moves or cannot be verified. Without verified SHAs, reviewers use only the embedded patch and report incomplete coverage if it contains only previews.
+**Evidence.** Reviewers trace changed contracts through unchanged consumers, earlier effects, response delivery, retries and tests. The report records examined, excluded and unresolved paths. GitLab dependency reads use the MR head and base SHAs, not the session checkout. MR diff links with `?base=<sha>&head=<sha>` fail if the revision moves or cannot be verified. Without verified MR revisions, review stays limited to supplied evidence and cannot approve.
 
-**Verification.** Reviews are static by default. `--verify` asks the main session, not reviewers, to run targeted regression tests in a trusted isolated environment matching the reviewed change. If that cannot be done safely, the verdict reports the gap. The review is chat-only: no automatic edits, comments, or pushes.
+**Verification.** Reviews are static by default. `--verify` requests targeted regression tests in a trusted isolated environment matching the reviewed change. A successful foreground test result must match the reported command and summary. Blocked or unconfirmed verification precludes approval. The review is chat-only: no automatic edits, comments or pushes.
 
 Resuming a saved `/annotate code-review` draft restores its review depth and notes, not permission to run tests.
 
-**Result.** The bundled `reviewer` declares this `output` schema in its frontmatter:
+**Result.** The command supplies its own structured schema, independent of `task.structured`. Each observation gets an ID. A separate reviewer must confirm, refute, link a duplicate, identify missing evidence, defer with an owner, or give a scope boundary. The report retains original observations, including incremental submissions missing from a later verdict.
+
+| Verdict | Meaning |
+| ------- | ------- |
+| Approve | Whole-change coverage and required checks complete, no blockers or unresolved material concerns |
+| Changes requested | Confirmed blocking defect |
+| Insufficient evidence | Missing coverage, reviewer failure, missing disposition, unresolved material concern or unavailable required verification |
+| Scoped verification passed | The specified scope passed, not a whole-change approval |
+
+**Standalone reviewer tasks.** Outside the command, the bundled `reviewer` declares this default `output` schema:
 
 | Field | Type | Meaning |
 | ----- | ---- | ------- |

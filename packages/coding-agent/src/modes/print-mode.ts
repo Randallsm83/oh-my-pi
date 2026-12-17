@@ -12,9 +12,15 @@ import { $flag, isRecord, logger, postmortem, sanitizeText, stringifyJsonLine } 
 import { getSkillSlashCommandName } from "../extensibility/skills";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
+import { INSUFFICIENT_EVIDENCE } from "../extensibility/custom-commands/bundled/review/ledger";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
-import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	REVIEW_REPORT_MESSAGE_TYPE,
+	SHUTDOWN_CONSOLIDATE_BUDGET_MS,
+} from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
@@ -342,6 +348,7 @@ async function runPrintModeCore(
 	// persisted previous turn must not be reprinted or its old stop reason
 	// reused as this run's exit status.
 	let admittedAgentTurn = false;
+	let pendingReview = false;
 	// The session's cost-cap refusal when the last admitted turn started; a newer one stopped that turn.
 	let costCapRefusalBeforeTurn = session.costCapRefusal;
 	// The print-mode-dispatched commands. Only commands whose runtime hooks
@@ -490,6 +497,21 @@ async function runPrintModeCore(
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
 		if (schemaRun) trackYield(event);
+		if (
+			event.type === "message_end" &&
+			event.message.role === "custom" &&
+			event.message.customType === REVIEW_REPORT_MESSAGE_TYPE &&
+			typeof event.message.content === "string"
+		) {
+			admittedAgentTurn = false;
+			pendingReview = false;
+			const report = event.message.content;
+			if (report.startsWith(`## ${INSUFFICIENT_EVIDENCE}`)) builtinFailed = true;
+			if (mode === "text") {
+				if (schemaRun) writeStderrLine(report);
+				else stdout.writeLine(`${sanitizeText(report)}\n`);
+			}
+		}
 		// In JSON mode, output all events
 		if (mode === "json") {
 			stdout.writeLine(`${stringifyJsonLine(printableEvent(event))}\n`);
@@ -617,7 +639,23 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
+		await logger.time("print:prompt", () =>
+			submitCliPrompt(cliPromptHost, text, {
+				images,
+				audios,
+				commandStart,
+				onPromptAdmitted: () => {
+					if (session.isReviewRunning) {
+						admittedAgentTurn = false;
+						pendingReview = true;
+					}
+				},
+			}),
+		);
+		if (pendingReview) {
+			builtinFailed = true;
+			pendingReview = false;
+		}
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched

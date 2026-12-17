@@ -38,7 +38,7 @@ import {
 	UnifiedMentionEngine,
 	type UnifiedMentionSnapshot,
 } from "./mentions";
-import { getPromptActionPrefix } from "./tokens";
+import { getPromptActionPrefix, slashArgumentSeparator } from "./tokens";
 
 interface PromptActionDefinition {
 	id: string;
@@ -376,11 +376,14 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 			return undefined;
 		}
 		const commandText = textBeforeCursor.slice(leadingSlashStart);
-		const spaceIndex = commandText.indexOf(" ");
+		const spaceIndex = slashArgumentSeparator(commandText);
 		if (spaceIndex === -1) return undefined;
 		const commandName = commandText.slice(1, spaceIndex);
 		const command = this.#commands.find(cmd => cmd.name === commandName || cmd.aliases?.includes(commandName));
-		return command && { command, argument: commandText.slice(spaceIndex + 1) };
+		const argument = commandText.slice(spaceIndex + 1);
+		// Only the tool name belongs to /force. The rest is an ordinary prompt.
+		if (commandName === "force" && /\s/.test(argument)) return undefined;
+		return command && { command, argument };
 	}
 
 	#outranksModelMention(lines: string[], cursorLine: number, textBeforeCursor: string): boolean {
@@ -420,7 +423,8 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 			return { lines: newLines, cursorLine, cursorCol: beforePrefix.length, onApplied: () => item.execute(prefix) };
 		}
 
-		if (isModelMentionPrefix(prefix)) {
+		// Slash arguments such as /prewalk supply the full replacement, including the caret.
+		if (isModelMentionPrefix(prefix) && !isModelMentionPrefix(item.value)) {
 			return applyModelMentionCompletion(lines, cursorLine, cursorCol, item, prefix);
 		}
 

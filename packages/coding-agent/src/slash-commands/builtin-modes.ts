@@ -43,7 +43,7 @@ import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
-import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
+import { buildEffortArgumentCompletions } from "./builtin-completions";
 import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
@@ -160,7 +160,10 @@ function speedTierEnabled(
 	return ultra ? session.isUltrafastModeEnabled() : !session.isUltrafastModeEnabled() && session.isFastModeEnabled();
 }
 
-const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this mode", off: "Disable this mode" }));
+const toggleArguments = {
+	subcommands: subcommands({ on: inlineChoice("Enable this mode"), off: inlineChoice("Disable this mode") }),
+	subcommandOptional: true,
+};
 
 /** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
 function speedToggle(name: "fast" | "ultrafast", description: string): SlashCommandSpec {
@@ -168,7 +171,7 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 	return {
 		name,
 		inline: true,
-		inlineArgumentCompleter: () => completeToggle,
+		...toggleArguments,
 		icon: name === "ultrafast" ? "rocket" : "fast",
 		description,
 		allowArgs: true,
@@ -289,13 +292,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "shield",
 		description: "Plan, run, inspect, import, and compare OMP-native security scans",
 		allowArgs: true,
-		acpInputHint: "<plan|scan|status|cancel|scans|show|import|export|validate|compare|disposition>",
+		acpInputHint: "<plan|scan|status|cancel|scans|cloud|show|import|export|validate|compare|disposition>",
 		subcommands: subcommands({
 			plan: "Create an immutable security scan plan",
 			scan: "Start a planned or newly planned native scan",
 			status: "Show native scan operation status",
 			cancel: "Cancel a running native scan",
 			scans: "List stored project security scans",
+			cloud: ["Manage Codex Security cloud scans", "<scans|start|status|pull>"],
 			show: "Render a scan or security:// resource",
 			import: "Import SARIF or a Codex Security bundle",
 			export: "Export a canonical bundle, SARIF, or report",
@@ -537,7 +541,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "slow",
 		inline: true,
-		inlineArgumentCompleter: () => completeToggle,
+		...toggleArguments,
 		icon: "fast",
 		description:
 			"Toggle slow mode: flex tier on OpenAI/Google; on Anthropic, continue at low priority after the Claude session limit",
@@ -600,7 +604,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "computer",
 		inline: true,
-		inlineArgumentCompleter: () => completeToggle,
+		...toggleArguments,
 		icon: "computer",
 		description: "Toggle computer use for this session",
 		allowArgs: true,

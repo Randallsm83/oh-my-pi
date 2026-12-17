@@ -7,6 +7,11 @@ import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { collectMcpServerNames } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { buildTuiBuiltinSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/autocomplete";
+import { createRoot } from "@oh-my-pi/pi-tui";
+import { Composer } from "../src/ui/composer";
+import { typeKeys } from "./helpers/tcodingagen30-composer";
+import { settle } from "./ui/composer/harness";
 import {
 	getConfigRootDir,
 	getMCPConfigPath,
@@ -105,7 +110,7 @@ describe("MCP server-name autocomplete", () => {
 		).toEqual(["override-server", "project-server", "runtime-discovered"]);
 	});
 
-	test("/mcp completes subcommands, then server names filtered by prefix, and nothing for add", async () => {
+	test("/mcp completes eligible server names, but offers only the wizard scope before an add name", async () => {
 		await writeConfig("user", {
 			"my-server": { type: "stdio", command: "one" },
 			"my-other": { type: "stdio", command: "two" },
@@ -118,7 +123,8 @@ describe("MCP server-name autocomplete", () => {
 		const filtered = await complete("enable my-s");
 		expect(filtered?.map(item => item.label)).toEqual(["my-server"]);
 		expect(filtered?.[0]?.value).toBe("enable my-server ");
-		expect(await complete("add ")).toBeNull();
+		expect(await labels("add ")).toEqual(["--scope"]);
+		expect(await complete("add my-")).toBeNull();
 	});
 
 	test.each([
@@ -175,5 +181,28 @@ describe("MCP server-name autocomplete", () => {
 			["project-only", "remove project-only "],
 			["user-only (user)", "remove user-only --scope user "],
 		]);
+	});
+
+	test("Enter still accepts a partial MCP remove name, without inserting the user scope twice", async () => {
+		await writeConfig("user", { "user-only": { type: "stdio", command: "one" } });
+		const { complete } = mcpCommand();
+		const items = await complete("remove us");
+		const sent: string[] = [];
+		const editor = createRoot(
+			() =>
+				new Composer({
+					autocomplete: new CombinedAutocompleteProvider(
+						[{ name: "mcp", getArgumentCompletions: () => items }],
+						projectDir,
+					),
+					onSubmit: text => sent.push(text),
+				}),
+		);
+		typeKeys(editor, "/mcp remove us");
+		await settle();
+		typeKeys(editor, "\r");
+		expect(sent).toEqual([]);
+		expect(editor.text()).toBe("/mcp remove user-only --scope user ");
+		expect((await complete("rm us", " --scope user"))?.map(item => item.value)).toEqual(["rm user-only"]);
 	});
 });

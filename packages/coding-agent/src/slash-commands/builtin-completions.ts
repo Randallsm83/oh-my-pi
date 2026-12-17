@@ -13,12 +13,15 @@ import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { encodeLocalPath } from "../modes/local-file-editor";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { expandTilde } from "../tools/path-utils";
+import { argumentInput, completeScopedNames, type ArgumentInput } from "./argument-completion";
 import type { SubcommandDef, TuiSlashCommandRuntime } from "./types";
 
 /** Options shared by the declarative subcommand completers. */
 interface SubcommandCompletionOptions {
 	/** Mirrors `BuiltinSlashCommand.subcommandOptional`. */
 	optional?: boolean;
+	/** Only submitted commands may complete a multi-word choice after a space. */
+	submitted?: boolean;
 }
 
 /** Ghost text completing `prefix` to `sub`: its remaining name characters, then its usage. */
@@ -29,20 +32,22 @@ function subcommandRemainderHint(sub: SubcommandDef, prefix: string): string | u
 
 /**
  * Build getArgumentCompletions from declarative subcommand definitions; each item's hint is the
- * ghost text shown while it is selected. An optional subcommand offers nothing until a prefix is typed.
+ * ghost text shown while it is selected. Bare optional commands still submit on Enter.
  */
 export function buildArgumentCompletions(
 	subcommands: SubcommandDef[],
 	options: SubcommandCompletionOptions = {},
-): (prefix: string) => AutocompleteItem[] | null {
-	return (argumentPrefix: string) => {
-		if (argumentPrefix.includes(" ")) return null; // past the subcommand
-		if (options.optional && argumentPrefix.length === 0) return null;
+): (prefix: string, suffix?: string) => AutocompleteItem[] | null {
+	return (argumentPrefix, suffix = "") => {
+		const nested = argumentPrefix.includes(" ");
+		if (nested && !options.submitted) return null;
+		if (argumentPrefix && /^\S/.test(suffix)) return null;
 		const lower = argumentPrefix.toLowerCase();
 		const matches = subcommands
 			.filter(s => s.name.startsWith(lower))
 			.map(s => ({
-				value: `${s.name} `,
+				value: /^\s/.test(suffix) ? s.name : `${s.name} `,
+				...(nested || (options.optional && !argumentPrefix) ? { requireSelectionOnEnter: true } : {}),
 				label: s.name,
 				description: s.description,
 				hint: subcommandRemainderHint(s, lower),
@@ -118,7 +123,6 @@ const MCP_SERVER_NAME_SUBCOMMANDS: Readonly<Record<string, { disabledOnly: boole
 	disable: { disabledOnly: true, disabledConfig: true },
 	unauth: { disabledOnly: false, disabledConfig: true },
 	test: { disabledOnly: false, disabledConfig: false },
-	remove: { disabledOnly: false, disabledConfig: false },
 	reconnect: { disabledOnly: false, disabledConfig: false },
 	reauth: { disabledOnly: false, disabledConfig: false },
 };
@@ -131,19 +135,21 @@ const MCP_SERVER_NAME_SUBCOMMANDS: Readonly<Record<string, { disabledOnly: boole
 export function buildMcpArgumentCompletions(
 	subcommands: SubcommandDef[],
 	runtime: TuiSlashCommandRuntime,
-): (argumentPrefix: string) => Promise<AutocompleteItem[] | null> {
+): (argumentPrefix: string, suffix?: string) => Promise<AutocompleteItem[] | null> {
 	const genericCompletions = buildArgumentCompletions(subcommands);
-	return async (argumentPrefix: string) => {
+	return async (argumentPrefix, suffix = "") => {
 		const spaceIndex = argumentPrefix.indexOf(" ");
-		if (spaceIndex === -1) return genericCompletions(argumentPrefix);
+		if (spaceIndex === -1) return genericCompletions(argumentPrefix, suffix);
 
 		const rawSubcommand = argumentPrefix.slice(0, spaceIndex);
 		const lowerSubcommand = rawSubcommand.toLowerCase();
+		if (lowerSubcommand === "remove" || lowerSubcommand === "rm") {
+			const input = argumentInput(argumentPrefix, suffix);
+			return input.args.length === 1 ? buildMcpRemoveCompletions(input) : null;
+		}
 		if (!Object.hasOwn(MCP_SERVER_NAME_SUBCOMMANDS, lowerSubcommand)) return null;
 		const { disabledOnly, disabledConfig } = MCP_SERVER_NAME_SUBCOMMANDS[lowerSubcommand]!;
 		const namePrefix = argumentPrefix.slice(spaceIndex + 1).toLowerCase();
-		if (lowerSubcommand === "remove") return await buildMcpRemoveCompletions(rawSubcommand, namePrefix);
-
 		let serverNames: string[];
 		try {
 			serverNames = await collectMcpServerNames(runtime.ctx, undefined, disabledOnly, disabledConfig);
@@ -163,10 +169,7 @@ export function buildMcpArgumentCompletions(
  * target scope (project by default), so only config-file names complete; a user-only name gets
  * `--scope user` appended so the inserted command runs as-is.
  */
-async function buildMcpRemoveCompletions(
-	rawSubcommand: string,
-	namePrefix: string,
-): Promise<AutocompleteItem[] | null> {
+async function buildMcpRemoveCompletions(input: ArgumentInput): Promise<AutocompleteItem[] | null> {
 	const cwd = getProjectDir();
 	let projectNames: string[];
 	let userNames: string[];
@@ -182,17 +185,7 @@ async function buildMcpRemoveCompletions(
 		return null;
 	}
 
-	const projectNameSet = new Set(projectNames);
-	const allNames = new Set([...projectNames, ...userNames]);
-	const matches: AutocompleteItem[] = [...allNames]
-		.filter(name => name.toLowerCase().startsWith(namePrefix))
-		.map(name =>
-			projectNameSet.has(name)
-				? { value: `${rawSubcommand} ${name} `, label: name }
-				: { value: `${rawSubcommand} ${name} --scope user `, label: `${name} (user)` },
-		)
-		.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }));
-	return matches.length > 0 ? matches : null;
+	return completeScopedNames(input, projectNames, userNames, false);
 }
 
 /**
@@ -206,6 +199,10 @@ export function buildSubcommandInlineHint(
 	return (argumentText: string) => {
 		const trimmed = argumentText.trimStart();
 		const spaceIndex = trimmed.indexOf(" ");
+		if (spaceIndex !== -1) {
+			const nested = subcommands.find(s => s.name.startsWith(trimmed.toLowerCase()));
+			if (nested) return subcommandRemainderHint(nested, trimmed) ?? null;
+		}
 
 		if (spaceIndex === -1) {
 			const prefix = trimmed.toLowerCase();

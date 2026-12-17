@@ -2105,7 +2105,7 @@ export interface RegisteredCommand {
 	/** Path of the extension that registered the command. */
 	extensionPath: string;
 	description?: string;
-	getArgumentCompletions?: (argumentPrefix: string) => AutocompleteItem[] | null;
+	getArgumentCompletions?: (argumentPrefix: string, argumentSuffix?: string) => AutocompleteItem[] | null;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 }
 

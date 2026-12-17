@@ -32,10 +32,7 @@ export interface BuiltinSlashCommand {
 	modelArgument?: boolean;
 	/** Subcommands for dropdown completion (e.g. /mcp add, /mcp list). */
 	subcommands?: SubcommandDef[];
-	/**
-	 * The bare command is a complete invocation (`/fork`): subcommand completion waits for a typed
-	 * prefix, so Enter on `/name ` submits the bare command instead of accepting the first subcommand.
-	 */
+	/** Enter submits the bare command (`/fork `) unless the user selects a subcommand or types a prefix. */
 	subcommandOptional?: boolean;
 	/** Static inline hint when command takes a simple argument (no subcommands). */
 	inlineHint?: string;

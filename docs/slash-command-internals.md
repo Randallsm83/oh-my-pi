@@ -155,6 +155,8 @@ Then `init()` calls `refreshSlashCommandState(...)`, reusing the session's start
 `refreshSlashCommandState(...)` also updates `session.setSlashCommands(...)` so prompt expansion uses the same discovered file command set.
 Extension-registered autocomplete factories wrap this base provider in registration order; malformed or throwing factories are skipped.
 
+At the start of a prompt, Tab can complete more than the command name. For example, `/memory mm sh` completes to `/memory mm show`, and `/force:rea` completes to `/force:read` when `read` is active. Tab inserts the suggestion without running the command. For optional arguments such as `/open `, Enter submits what you typed unless you explicitly select a suggestion.
+
 While writing a prompt, type a space and a slash prefix such as `/ultrafas`. Enter runs the highlighted bare command. Tab completes its name without running it and opens any inline subcommand choices. You can also type `/advisor sta` directly: press Enter or Tab, or click `status`, to run `/advisor status`. Only the invocation disappears; the rest of the draft stays untouched. Free-form arguments and destructive subcommands are not offered. Skills still insert a `/skill:<name>` token for the eventual prompt.
 
 ### Refresh lifecycle
@@ -482,7 +484,7 @@ The whole remainder after `/annotate` is one source specification (`CustomComman
 - Unquoted `last`, `session`, and `code-review …` select those modes. To annotate a file whose path starts with one of these words, prefix it with `./` (for example `/annotate ./code-review notes.md`).
 - Anything else is one file path, spaces included, resolved with `resolveReadPath` against the live session cwd. Missing or non-regular paths notify and never fall back to literal text.
 
-Argument completion offers the modes, a `./` file-path starter, and a quote starter. `CustomCommand.getArgumentCompletions(prefix, cwd)` receives the live session cwd, so file suggestions follow `/move` and `/wt`.
+Argument completion offers the modes, a `./` file-path starter, and a quote starter. After `/annotate code-review`, Tab suggests the same flags as `/review`. `CustomCommand.getArgumentCompletions(prefix, cwd, suffix)` receives the live session cwd and the text after the cursor, so file suggestions follow `/move` and `/wt` and review flags account for options on both sides of the cursor.
 
 The annotation pane syntax-highlights supported file types, selected code blocks with a known language, and diff contents in ANSI terminals and Tern. In ANSI, added and removed code keeps a distinct background tint even when syntax colors are active. Line notes still refer to the original source line or old/new diff line, including when the display wraps.
 

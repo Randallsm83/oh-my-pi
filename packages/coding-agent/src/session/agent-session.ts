@@ -214,6 +214,8 @@ import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
+import { INSUFFICIENT_EVIDENCE } from "../extensibility/custom-commands/bundled/review/ledger";
+import { runReview } from "../extensibility/custom-commands/bundled/review/run";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { MCPLoadResult } from "../mcp";
 import type {
@@ -845,6 +847,7 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
  * after, while a hung server costs at most 1.5s.
  */
 export const MCP_DISCOVERY_TURN_WAIT_MS = 1500;
+export const REVIEW_REPORT_MESSAGE_TYPE = "review-report";
 /** Marks work running inside the deferred extension load so it never waits on itself. */
 const deferredExtensionLoadScope = new AsyncLocalStorage<true>();
 /**
@@ -1737,6 +1740,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#usagePreflightAbortControllers = new Set<AbortController>();
 	/** Custom and MCP prompt commands still running; abort() cancels them. */
 	#commandAbortControllers = new Set<AbortController>();
+	#reviewAbortController: AbortController | undefined;
 	#queuedMessageDrainBlocked = false;
 	#queueDrainPauseDepth = 0;
 	#projectMoveInput?: PromiseWithResolvers<void>;
@@ -8931,6 +8935,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// stopping it: label it as interrupted so `omp --restore` goes on with it.
 		const abortReason = cutsTurnOff(options.reason) ? INTERRUPTED_TURN_ERROR : undefined;
 		const postPromptDrain = this.#cancelPostPromptTasks(abortReason);
+		this.#reviewAbortController?.abort(abortReason);
 		this.agent.abort(abortReason);
 		try {
 			await withTimeout(
@@ -9458,6 +9463,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether agent is currently streaming a response */
 	get isStreaming(): boolean {
 		return this.agent.state.isStreaming || this.#promptInFlightCount > 0;
+	}
+
+	/** A local review has no parent user turn to rewind on Escape. */
+	get isReviewRunning(): boolean {
+		return this.#reviewAbortController !== undefined && !this.#reviewAbortController.signal.aborted;
 	}
 
 	/** Transcript epoch: advances on `/clear` and `/new`, never when resuming an existing session. */
@@ -11473,7 +11483,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 
 				// Try custom commands (TypeScript slash commands)
-				const customResult = await this.#tryExecuteCustomCommand(text);
+				const customResult = await this.#tryExecuteCustomCommand(text, options);
 				if (customResult !== null) {
 					if (customResult === "") {
 						followUps?.release();
@@ -12735,7 +12745,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
 	 * If the command returns void, returns empty string to indicate it was handled.
 	 */
-	async #tryExecuteCustomCommand(text: string): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string, options?: PromptOptions): Promise<string | null> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -12758,23 +12768,49 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hasQueuedMessages: baseCtx.hasPendingMessages,
 			signal: controller.signal,
 		} as unknown as CustomCommandContext;
+		const generation = this.#sessionGeneration;
+		let reviewing = loaded.source === "bundled" && commandName === "review";
+		let report: string | undefined;
+		if (reviewing || (loaded.source === "bundled" && commandName === "annotate")) {
+			ctx.runReview = async plan => {
+				reviewing = true;
+				if (controller.signal.aborted || this.#isDisposed || generation !== this.#sessionGeneration) return;
+				const runtime = this.#evalToolSession;
+				if (options?.synthetic || options?.attribution === "agent") throw new Error("Review requires user input.");
+				if (!runtime || !this.hasBuiltInTool("task") || !this.getEnabledToolNames().includes("task")) {
+					throw new Error("Review requires the built-in task tool to be enabled.");
+				}
+				if (this.isStreaming) throw new Error("Wait for the current turn to finish before reviewing.");
+				this.#reviewAbortController = controller;
+				const epoch = this.#beginInFlight();
+				try {
+					options?.onPromptAdmitted?.();
+					report = await runReview(runtime, plan, controller.signal);
+				} finally {
+					if (this.#reviewAbortController === controller) this.#reviewAbortController = undefined;
+					this.#endInFlight(epoch);
+				}
+			};
+		}
 
 		try {
 			const args = parseCommandArgs(argsString);
+			if (loaded.source === "bundled" && commandName === "annotate" && args[0] === "code-review") reviewing = true;
 			// Commands that consult findScopedSettings, including /review, must see this
 			// session's cache kill switch instead of the default enabled cache.
 			const result = await withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
 			// If result is a string, it's a prompt to send to LLM
 			// If void/undefined, command handled everything
-			return result ?? "";
+			if (!reviewing) return result ?? "";
 		} catch (err) {
 			// The command's own abort ends it without an error; anything else it throws is still reported.
 			const aborted =
 				controller.signal.aborted &&
 				(err === controller.signal.reason || (err instanceof Error && err.name === "AbortError"));
 			if (aborted) return "";
-			// Emit error via extension runner
-			if (this.#extensionRunner) {
+			if (reviewing) {
+				report = `## ${INSUFFICIENT_EVIDENCE}\n\n${err instanceof Error ? err.message : String(err)}`;
+			} else if (this.#extensionRunner) {
 				this.#extensionRunner.emitError({
 					extensionPath: `custom-command:${commandName}`,
 					event: "command",
@@ -12784,10 +12820,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const message = err instanceof Error ? err.message : String(err);
 				logger.error("Custom command failed", { commandName, error: message });
 			}
-			return ""; // Command was handled (with error)
 		} finally {
 			this.#commandAbortControllers.delete(controller);
 		}
+		if (report && !controller.signal.aborted && !this.#isDisposed && generation === this.#sessionGeneration) {
+			await this.#sendCustomMessage({
+				customType: REVIEW_REPORT_MESSAGE_TYPE,
+				content: report,
+				display: true,
+				excludeFromContext: true,
+			});
+		}
+		return "";
 	}
 
 	/**

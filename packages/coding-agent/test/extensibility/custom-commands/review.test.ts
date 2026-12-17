@@ -187,15 +187,21 @@ describe("ReviewCommand", () => {
 		const project = spyOn(glab, "resolveDefaultGitlabProjectMemoized").mockRejectedValue(new Error("offline"));
 		const labels = async (prefix: string) =>
 			(await review.getArgumentCompletions(prefix, tmpDir))?.map(item => item.label) ?? [];
-		expect(await labels("")).toEqual(["--quick", "--deep", "--verify"]);
+		const scope = ["--scoped", "--full", "--previous"];
+		expect(await labels("")).toEqual(["--quick", "--deep", "--verify", ...scope]);
 		expect(await labels("--d")).toEqual(["--deep"]);
-		expect(await labels("--quick ")).toEqual(["--verify"]);
-		expect(await labels("--deep acme/app#8 --")).toEqual(["--verify"]);
-		expect(await labels("--verify #7 ")).toEqual(["--quick", "--deep"]);
+		expect(await labels("--quick ")).toEqual(["--verify", ...scope]);
+		expect(await labels("--deep acme/app#8 --")).toEqual(["--verify", ...scope]);
+		expect(await labels("--verify #7 ")).toEqual(["--quick", "--deep", ...scope]);
+		expect(await labels("--scoped !7 --f")).toEqual([]);
+		expect(await labels("--full --s")).toEqual([]);
+		expect(await labels("--previous ")).toEqual([]);
+		expect(await labels(`--previous ${"a".repeat(40)} --p`)).toEqual([]);
 		expect(await labels("!7 --q")).toEqual(["--quick"]);
 		expect(repo).not.toHaveBeenCalled();
 		expect(project).not.toHaveBeenCalled();
-		expect(await labels("--verify --quick ")).toEqual([]);
+		expect(await labels("--verify --quick ")).toEqual(scope);
+		expect(await labels(`--verify --quick --full --previous ${"a".repeat(40)} `)).toEqual([]);
 		expect(await labels("--deep --q")).toEqual([]);
 		expect(await labels("--quick --deep ")).toEqual([]);
 		expect(await labels("mr://invalid --")).toEqual([]);
@@ -258,7 +264,7 @@ describe("ReviewCommand", () => {
 		expect(composer.text()).toBe("/review #7 --quick --verify ");
 	});
 
-	it("inserts only the compatible flag before an existing depth and target", async () => {
+	it("inserts a compatible flag before an existing depth and target", async () => {
 		const composer = createRoot(() => new Composer({ text: "/review --deep #7", autocomplete: reviewProvider() }));
 		composer.setCursor("/review ".length);
 		typeKeys(composer, "\t");
@@ -273,10 +279,20 @@ describe("ReviewCommand", () => {
 			const result = await provider.getSuggestions([prefix + suffix], 0, prefix.length);
 			return result?.items.map(item => item.label) ?? [];
 		};
-		expect(await flags("/review ", "#7 --verify")).toEqual(["--quick", "--deep"]);
+		expect(await flags("/review ", "#7 --verify")).toEqual(["--quick", "--deep", "--scoped", "--full", "--previous"]);
+		expect(await flags("/review --f", " #7 --scoped")).toEqual([]);
+		expect(await flags("/review --s", " #7 --full")).toEqual([]);
+		expect(await flags("/review --p", ` #7 --previous ${"a".repeat(40)}`)).toEqual([]);
+		expect(await flags("/review --s", " #7 -- --full")).toEqual(["--scoped"]);
+		expect(await flags("/review --p", " #7 check --previous")).toEqual(["--previous"]);
 		expect(await flags("/review --q", " #7 --deep")).toEqual([]);
 		expect(await flags("/review --d", "eep #7")).toEqual([]);
-		expect(await flags("/review --quick ", "#7 -- --verify")).toEqual(["--verify"]);
+		expect(await flags("/review --quick ", "#7 -- --verify")).toEqual([
+			"--verify",
+			"--scoped",
+			"--full",
+			"--previous",
+		]);
 	});
 
 	it("keeps path completion and preserves quoted directories, spacing and targets when accepting a flag", async () => {
@@ -924,12 +940,14 @@ describe("ReviewCommand", () => {
 		spyOn(vcs, "require").mockReturnValue({
 			logOnelines: async () => ["abc1234 Fix review command"],
 		} as unknown as VcsRepo);
-		spyOn(vcs, "requireGit").mockReturnValue({ showCommit } as unknown as VcsGitRepo);
+		const sha = "abc1234".padEnd(40, "0");
+		const commitDetails = async () => ({ sha, parents: [] });
+		spyOn(vcs, "requireGit").mockReturnValue({ showCommit, commitDetails } as unknown as VcsGitRepo);
 		const { result } = await review([], {
 			selectResults: ["3. Review a specific commit", "abc1234 Fix review command"],
 		});
 		expect(result).toContain("Reviewing commit `abc1234`");
 		expect(result).toContain("src/pr.ts");
-		expect(showCommit).toHaveBeenCalledWith("abc1234");
+		expect(showCommit).toHaveBeenCalledWith(sha);
 	});
 });

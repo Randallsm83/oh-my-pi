@@ -153,12 +153,14 @@ export type ReviewDepth = "auto" | "quick" | "deep";
 export interface ReviewPlan {
 	assignments: string[];
 	reasons: string[];
+	omission: boolean;
 }
 
 const GENERAL_REVIEW = "General review: check correctness, regressions and test coverage across the change.";
+export const REGRESSION_LENS = "Regressions: check existing callers, compatibility and user-visible behavior.";
 const REVIEW_LENSES = [
 	"Correctness: trace changed logic, edge cases and failure paths.",
-	"Regressions: check existing callers, compatibility and user-visible behavior.",
+	REGRESSION_LENS,
 	"Tests: identify missing cases and assertions that would miss incorrect behavior.",
 	"Architecture: check ownership, dependencies and interactions across boundaries.",
 ];
@@ -185,14 +187,13 @@ const REVIEW_SIGNALS = [
 	},
 ];
 
-/** Unknown scope still needs review; a known empty snapshot does not. */
-export function planReview(snapshot: ReviewDiffSnapshot | undefined, depth: ReviewDepth): ReviewPlan {
-	if (snapshot?.files.length === 0) return { assignments: [], reasons: ["no reviewable files"] };
-	if (depth === "quick") return { assignments: [GENERAL_REVIEW], reasons: ["quick review requested"] };
+const NEW_FAILURE = /\b(?:throw|raise|die|croak|confess)\b|\b(?:reject|panic!?|abort|fatalError|Err)\s*\(/;
 
+function assessReview(snapshot: ReviewDiffSnapshot | undefined) {
 	const reasons: string[] = [];
 	const sections: number[] = [];
 	let lines = 0;
+	let newFailure = false;
 	for (const file of snapshot?.files ?? []) {
 		if (LOW_SIGNAL_PATH.test(file.path)) continue;
 		const before = lines;
@@ -203,6 +204,7 @@ export function planReview(snapshot: ReviewDiffSnapshot | undefined, depth: Revi
 			const code = comment < 0 ? line : line.slice(0, comment);
 			if (!code || /^\*(?:\/|\s|$)/.test(code)) continue;
 			lines++;
+			if (!newFailure && row.kind === "added") newFailure = NEW_FAILURE.test(code);
 			for (const { pattern, reason } of REVIEW_SIGNALS) {
 				if (pattern.test(code) && !reasons.includes(reason)) reasons.push(reason);
 			}
@@ -219,12 +221,26 @@ export function planReview(snapshot: ReviewDiffSnapshot | undefined, depth: Revi
 		reasons.push(`changes span ${sections.length} code sections`);
 		reviewers = 4;
 	}
+	return { reasons, sections, lines, reviewers, newFailure };
+}
+
+/** Unknown scope still needs review; a known empty snapshot does not. */
+export function planReview(snapshot: ReviewDiffSnapshot | undefined, depth: ReviewDepth): ReviewPlan {
+	if (snapshot?.files.length === 0) return { assignments: [], reasons: ["no reviewable files"], omission: false };
+	const { reasons, sections, lines, newFailure, reviewers: planned } = assessReview(snapshot);
+	const omission = depth === "deep" || planned > 1 || newFailure;
+	if (depth === "quick") return { assignments: [GENERAL_REVIEW], reasons: ["quick review requested"], omission };
+	let reviewers = planned;
 	if (depth === "deep") {
 		reasons.push("deep review requested");
 		reviewers = 4;
 	}
 	if (reviewers === 1) {
-		return { assignments: [GENERAL_REVIEW], reasons: [snapshot ? "limited change scope" : "scope not yet known"] };
+		return {
+			assignments: [GENERAL_REVIEW],
+			reasons: [snapshot ? "limited change scope" : "scope not yet known"],
+			omission,
+		};
 	}
 
 	// The table and remote diff URLs retain original indices, including gaps for exclusions.
@@ -239,7 +255,7 @@ export function planReview(snapshot: ReviewDiffSnapshot | undefined, depth: Revi
 			assignments.push(`${REVIEW_LENSES[0]} Focus on ${area}.`);
 		}
 	}
-	return { assignments, reasons };
+	return { assignments, reasons, omission };
 }
 
 /** Returns content rows only, preserving the patch's original row ordering. */

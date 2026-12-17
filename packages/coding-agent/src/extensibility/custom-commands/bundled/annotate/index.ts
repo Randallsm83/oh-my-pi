@@ -4,6 +4,7 @@ import type { AutocompleteItem } from "../../../../autocomplete/autocomplete";
 import { CombinedAutocompleteProvider } from "../../../../autocomplete/autocomplete";
 import type { TextReviewSource } from "./annotation-types";
 import {
+	dispatchReview,
 	liveCommandCwd,
 	resolvePrReviewTarget,
 	ReviewCommand,
@@ -12,7 +13,7 @@ import {
 	selectReviewChoice,
 	type ReviewPrRef,
 } from "../review";
-import { buildCodeReviewFeedback, type ReviewOptions } from "../review/prompt";
+import { buildCodeReviewFeedback, formatCodeReviewAnnotations, type ReviewOptions } from "../review/prompt";
 import {
 	getReviewTargetIssue,
 	type LocalReviewKind,
@@ -186,6 +187,14 @@ async function finishCodeReview(
 	const result = await showOverlay(ctx, target, { focus, depth: options.depth, resumed });
 	if (!result) return undefined;
 	const review = result.action === "review";
+	if (review && ctx.runReview) {
+		const notes = formatCodeReviewAnnotations(result.annotations, {
+			forReviewer: true,
+			supplementalInstructions: focus,
+		});
+		await dispatchReview(ctx, target, options, notes);
+		return undefined;
+	}
 	const feedback = buildCodeReviewFeedback(target, result.annotations, review, focus, options);
 	if (review) return feedback;
 	if (feedback) ctx.ui.pasteToEditor(feedback);

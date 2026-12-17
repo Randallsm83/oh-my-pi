@@ -12,6 +12,7 @@ import type { ExtensionUIContext } from "../extensions/types";
 import type { ExecOptions, ExecResult, HookCommandContext } from "../../extensibility/hooks/types";
 import type { AutocompleteItem } from "../../autocomplete/autocomplete";
 import type * as PiCodingAgent from "../../index";
+import type { ReviewRun } from "./bundled/review/run";
 
 // Re-export for custom commands to use
 export type { ExecOptions, ExecResult, HookCommandContext };
@@ -21,6 +22,8 @@ export interface CustomCommandContext extends HookCommandContext {
 	ui: ExtensionUIContext;
 	/** Aborts when the session is aborted while the command runs; pass it to work the command waits on. */
 	signal?: AbortSignal;
+	/** Execute a bundled code review and publish its report without a model turn. */
+	runReview?(plan: ReviewRun): Promise<void>;
 }
 
 /**

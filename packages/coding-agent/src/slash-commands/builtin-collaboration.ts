@@ -331,6 +331,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			list: "List active local Collab hosts (no links; use `omp collab link`)",
 			status: "Show link + participants",
 			stop: "Stop sharing",
+			start: ["Start a shared session", "[relayUrl]"],
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {

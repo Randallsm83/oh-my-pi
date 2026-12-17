@@ -18,7 +18,7 @@ test("lists only saved IDs and refreshes the secret scope after a rename", async
 		const value = "synthetic-value-not-for-the-picker";
 		store.set("demo-key", value);
 		const provider = createPromptActionAutocompleteProvider({
-			commands: [],
+			commands: [{ name: "force", allowArgs: true }],
 			basePath: directory.path(),
 			secrets: { isEnabled: () => true, listPersisted: async () => store.listMeta() },
 			keybindings: KeybindingsManager.inMemory(),
@@ -42,6 +42,11 @@ test("lists only saved IDs and refreshes the secret scope after a rename", async
 		const typed = "see (@S:DEM";
 		const forced = await provider.getForceFileSuggestions([typed], 0, typed.length);
 		expect(forced?.items.map(item => item.value)).toEqual(["@s:demo-key"]);
+		for (const line of ["/force:read @s:dem", "/force read @s:dem"]) {
+			const prompt = await provider.getMentionSuggestions([line], 0, line.length);
+			expect(prompt?.items.map(item => item.insertText)).toEqual(["@s:demo-key"]);
+			expect(provider.trySyncMentionCompletion([line], 0, line.length)?.mention.scope).toBe("secrets");
+		}
 
 		store.rename("demo-key", "renamed-key");
 		provider.invalidateSecrets();

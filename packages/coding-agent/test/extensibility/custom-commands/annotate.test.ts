@@ -591,6 +591,18 @@ describe("/annotate contracts", () => {
 		});
 	});
 
+	it("preserves code-review spacing and filters flags using the live cwd and suffix", async () => {
+		await withTempDir(async directory => {
+			await mkdir(join(directory, "review dir"));
+			const command = new AnnotateCommand(API);
+			const prefix = '  code-review   "./review dir"  #7 --quick ';
+			const items = await command.getArgumentCompletions(`${prefix}--`, directory, " --full");
+			expect(items?.map(item => item.value)).toEqual([`${prefix}--verify`, `${prefix}--previous `]);
+			expect(items?.every(item => item.requireSelectionOnEnter)).toBe(true);
+			expect(await command.getArgumentCompletions("code-review focus --v", directory)).toBeNull();
+		});
+	});
+
 	it("completes spaced file paths from the live cwd without quotes and keeps quoted text literal", async () => {
 		await withTempDir(async directory => {
 			await mkdir(join(directory, "nested folder"), { recursive: true });

@@ -106,11 +106,12 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Search, install, and update registry skills; review learned skills",
 		subcommands: subcommands({
 			search: ["Search the skill registry", "<query>"],
-			install: ["Install registry skills", "<@scope/name[@range]>… [--global]"],
+			install: ["Install registry skills", "<@scope/name[@range]>… [--global|-g]"],
 			installed: "List installed registry skills",
-			update: ["Update registry skills within their ranges", "[@scope/name…] [--global]"],
+			update: ["Update registry skills within their ranges", "[@scope/name…] [--global|-g]"],
 			learned: "Review learned (auto-learn) skills and their provenance",
 			forget: ["Delete a learned skill", "<name>"],
+			help: "Show usage guide",
 		}),
 		allowArgs: true,
 		handleTui: async (command, runtime) => {

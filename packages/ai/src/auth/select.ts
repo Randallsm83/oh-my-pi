@@ -17,7 +17,7 @@ import {
 	type CredentialBlocks,
 } from "./blocks";
 import type { AccountPolicies } from "./policy";
-import { authCredentialEquals, type CredentialPool } from "./pool";
+import { authCredentialEquals, type CredentialPool, type StoredCredential } from "./pool";
 import {
 	orderUsageRankedCandidates,
 	planPriority,
@@ -1261,7 +1261,7 @@ export class CredentialSelector {
 
 	/** Point `selection` at row `credentialId` in `latestRows`; false when it is gone or no longer OAuth. */
 	#rebindOAuthSelection(
-		latestRows: readonly StoredAuthCredential[],
+		latestRows: readonly StoredCredential[],
 		selection: { credential: OAuthCredential; index: number },
 		credentialId: number,
 	): boolean {
@@ -1391,6 +1391,13 @@ export class CredentialSelector {
 				usageChecked = true;
 			} else {
 				usage = await this.#deps.usage.known(provider, selection.credential, options);
+				// The usage probe may have rotated a still-unexpired token. Never write the old pair back.
+				if (
+					credentialId !== undefined &&
+					!this.#rebindOAuthSelection(this.#deps.pool.entries(provider), selection, credentialId)
+				) {
+					return undefined;
+				}
 				usageChecked = true;
 			}
 			if (rejectsUsage(usage)) return undefined;

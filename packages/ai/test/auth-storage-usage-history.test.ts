@@ -5,6 +5,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageHistoryEntry, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
+import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 
 const HOUR = 3_600_000;
 // Hour-aligned base so bucket boundaries in the tests are explicit.
@@ -172,6 +173,137 @@ describe("AuthStorage usage history recording", () => {
 		const sevenDay = rows.find(row => row.limitId === "anthropic:7d");
 		expect(sevenDay?.usedFraction).toBeCloseTo(0.84);
 		expect(sevenDay?.status).toBe("warning");
+	});
+});
+
+describe("Codex usage after an OAuth rejection", () => {
+	const provider = "openai-codex";
+	let storage: AuthStorage;
+
+	afterEach(() => {
+		setSystemTime();
+		storage.close();
+	});
+
+	async function open({ sibling = false, expiring = false, invalidGrant = false } = {}) {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const expires = Date.now() + 24 * HOUR;
+		await store.saveOAuth(provider, {
+			accountId: "affected",
+			access: "old",
+			refresh: "refresh-old",
+			expires: expiring ? Date.now() + 30_000 : expires,
+		});
+		const id = store.listAuthCredentials(provider)[0].id;
+		if (sibling) {
+			await store.saveOAuth(provider, { accountId: "other", access: "other", refresh: "refresh-other", expires });
+		}
+		const rejected: Record<string, number> = {};
+		const probes: string[] = [];
+		const exchanges: number[] = [];
+		const fetchUsage: FetchImpl = async (input, init) => {
+			if (String(input).endsWith("/accounts/verified_access")) return Response.json({});
+			const bearer = new Headers(init?.headers).get("authorization") ?? "";
+			probes.push(bearer);
+			if (rejected[bearer]) return new Response(null, { status: rejected[bearer] });
+			return Response.json({
+				plan_type: "pro",
+				rate_limit: {
+					primary_window: { used_percent: 25, limit_window_seconds: 18000, reset_at: 2_000_000_000 },
+				},
+			});
+		};
+		storage = new AuthStorage(store, {
+			usageProviderResolver: name => (name === provider ? openaiCodexUsageProvider : undefined),
+			usageFetch: fetchUsage as typeof fetch,
+			refreshOAuthCredentialMints: true,
+			refreshOAuthCredential: async (_, credentialId, credential) => {
+				exchanges.push(credentialId);
+				if (invalidGrant) throw new Error("OAuth refresh failed: 400 invalid_grant: refresh token revoked");
+				return { ...credential, access: "rotated", refresh: "refresh-rotated", email: "a@example.com", expires };
+			},
+		});
+		await storage.credentials.reload();
+		return { store, id, rejected, probes, exchanges };
+	}
+
+	it("shares one refresh of only the rejected unexpired login across concurrent usage reads", async () => {
+		const { store, id, rejected, probes, exchanges } = await open({ sibling: true });
+		rejected["Bearer old"] = 401;
+		const results = await Promise.all([
+			storage.usage.reports({ provider }),
+			storage.usage.reports({ provider, background: true }),
+		]);
+		for (const reports of results) {
+			expect(reports?.map(report => report.metadata?.accountId).sort()).toEqual(["affected", "other"]);
+			expect(reports?.find(report => report.metadata?.credentialId === id)?.limits[0].amount.usedFraction).toBe(
+				0.25,
+			);
+		}
+		expect(await storage.usage.reports({ provider })).toHaveLength(2);
+		expect(exchanges).toEqual([id]);
+		expect(probes.sort()).toEqual(["Bearer old", "Bearer other", "Bearer rotated"]);
+		expect(store.listAuthCredentials(provider).find(row => row.id === id)?.credential).toMatchObject({
+			access: "rotated",
+			refresh: "refresh-rotated",
+		});
+		expect(storage.usage.authRejection(provider, id)).toBeUndefined();
+	});
+
+	it("serves and retains the rotated token when a model's plan check triggers recovery", async () => {
+		const { id, store, rejected, exchanges } = await open();
+		rejected["Bearer old"] = 401;
+		const access = await storage.oauth.accessById(provider, id, { modelId: "gpt-5.3-codex-spark" });
+		expect(access).toMatchObject({ ok: true, accessToken: "rotated" });
+		expect(store.listAuthCredentials(provider)[0].credential).toMatchObject({ refresh: "refresh-rotated" });
+		expect(exchanges).toEqual([id]);
+	});
+
+	async function rejectCachedUsage(status: number, invalidGrant = false) {
+		const fixture = await open({ invalidGrant });
+		const { id, rejected, store } = fixture;
+		expect((await storage.usage.reports({ provider }))?.[0].limits[0].amount.usedFraction).toBe(0.25);
+		setSystemTime(new Date(Date.now() + 10 * 60_000));
+		rejected["Bearer old"] = status;
+		rejected["Bearer rotated"] = status;
+		expect(await storage.usage.reports({ provider })).toEqual([]);
+		expect(storage.usage.authRejection(provider, id)).toBe(status);
+		expect(await storage.usage.reports({ provider })).toEqual([]);
+		expect(store.listAuthCredentials(provider).map(row => row.id)).toEqual([id]);
+		return fixture;
+	}
+
+	it("hides stale quota without repeatedly rotating a replacement rejected with 401", async () => {
+		const { id, exchanges, probes } = await rejectCachedUsage(401);
+		expect(probes).toEqual(["Bearer old", "Bearer old", "Bearer rotated"]);
+		setSystemTime(new Date(Date.now() + 30_000));
+		await storage.usage.invalidate(provider);
+		expect(await storage.usage.reports({ provider })).toEqual([]);
+		expect(probes).toEqual(["Bearer old", "Bearer old", "Bearer rotated", "Bearer rotated"]);
+		expect(exchanges).toEqual([id]);
+	});
+
+	it("hides stale quota but keeps the login on invalid_grant after a 401", async () => {
+		const { id, exchanges, probes } = await rejectCachedUsage(401, true);
+		expect(probes).toEqual(["Bearer old", "Bearer old"]);
+		expect(exchanges).toEqual([id]);
+	});
+
+	it("hides stale quota on 403 without exchanging the refresh token", async () => {
+		const { exchanges, probes } = await rejectCachedUsage(403);
+		expect(probes).toEqual(["Bearer old", "Bearer old"]);
+		expect(exchanges).toEqual([]);
+	});
+
+	it.each([
+		{ outcome: "succeeded", invalidGrant: false, bearer: "Bearer rotated" },
+		{ outcome: "failed", invalidGrant: true, bearer: "Bearer old" },
+	])("does not refresh twice on 401 when proactive renewal $outcome", async ({ invalidGrant, bearer }) => {
+		const { id, rejected, exchanges, probes } = await open({ expiring: true, invalidGrant });
+		rejected[bearer] = 401;
+		expect(await storage.usage.reports({ provider })).toEqual([]);
+		expect(probes).toEqual([bearer]);
+		expect(exchanges).toEqual([id]);
 	});
 });
 

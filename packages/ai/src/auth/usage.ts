@@ -420,8 +420,78 @@ export class UsageService implements UsageApi {
 					});
 				}
 			}
+			// A failed preflight or a rejected fresh token must not cause a second exchange.
+			return this.#probeUsage(request, providerImpl, params);
 		}
 
+		const result = await this.#probeUsage(request, providerImpl, params);
+		const { provider, credential, credentialId } = request;
+		if (
+			result !== 401 ||
+			provider !== "openai-codex" ||
+			credential.type !== "oauth" ||
+			!credential.accessToken ||
+			!credential.refreshToken ||
+			timeoutSignal?.aborted
+		) {
+			return result;
+		}
+
+		// Selection probes may have no row id. Never rotate a sibling on an identity-only match.
+		const row = this.#deps.pool.entries(provider).find(entry => {
+			if (credentialId !== undefined) return entry.id === credentialId;
+			return (
+				entry.credential.type === "oauth" &&
+				entry.credential.access === credential.accessToken &&
+				entry.credential.accountId === credential.accountId &&
+				entry.credential.orgId === credential.orgId
+			);
+		});
+		if (row?.credential.type !== "oauth") return 401;
+		let next = row.credential;
+		if (next.access === credential.accessToken) {
+			// The normal failure cooldown is only seconds. Don't rotate on every poll if
+			// the grant fails or Codex rejects even the newly minted bearer.
+			const key = `codex-usage-recovery:${row.id}`;
+			const held = this.#deps.cache.get<string>(key);
+			const fingerprint = Bun.SHA256.hash(next.access, "base64url");
+			if (held && held.expiresAt > Date.now() && held.value === fingerprint) return 401;
+			try {
+				const refreshed = await this.#deps.refresher.refreshById(row.id, timeoutSignal, {
+					reason: "usage-probe",
+					rejectedAccess: next.access,
+				});
+				if (refreshed.credential.type !== "oauth") return 401;
+				next = refreshed.credential;
+			} catch (error) {
+				this.#deps.cache.set(key, { value: fingerprint, expiresAt: Date.now() + USAGE_REPORT_TTL_MS });
+				this.logger?.debug("Codex usage credential refresh failed", {
+					credentialId: row.id,
+					definitive: AIError.isDefinitiveOAuthFailure(error),
+				});
+				return 401;
+			}
+			this.#deps.cache.set(key, {
+				value: Bun.SHA256.hash(next.access, "base64url"),
+				expiresAt: Date.now() + USAGE_REPORT_TTL_MS,
+			});
+		}
+		if (next.access === credential.accessToken) return 401;
+		// Codex can fill in a missing account id or email during refresh. The
+		// retry, cache write and history must all describe the renewed login.
+		request.credential = buildUsageCredential(next);
+		return this.#probeUsage(request, providerImpl, {
+			...params,
+			credential: request.credential,
+			accountKey: usageCacheIdentity(request.credential),
+		});
+	}
+
+	async #probeUsage(
+		request: UsageRequestDescriptor,
+		providerImpl: UsageProvider,
+		params: UsageFetchParams,
+	): Promise<UsageReport | 401 | 403 | null> {
 		if (providerImpl.supports && !providerImpl.supports(params)) return null;
 
 		try {
@@ -566,7 +636,9 @@ export class UsageService implements UsageApi {
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
 		const promise = (async () => {
+			const original = request.credential;
 			const result = await this.#fetchUsageUncached(request, timeoutMs);
+			const reportKey = request.credential === original ? cacheKey : this.#deps.cache.reportKey(request);
 			// Block marks bump the generation too: a report racing a fresh 429 may
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
@@ -582,7 +654,7 @@ export class UsageService implements UsageApi {
 				// before the interval, so refresh times decorrelate within a few cycles
 				// and a poller on that interval always finds the report stale.
 				const ttlMs = this.#refreshIntervalMs ?? USAGE_REPORT_TTL_MS;
-				this.#deps.cache.set(cacheKey, {
+				this.#deps.cache.set(reportKey, {
 					value: report,
 					expiresAt: Date.now() + Math.max(floor, ttlMs * (1 - Math.random() * 0.25)),
 				});
@@ -594,7 +666,7 @@ export class UsageService implements UsageApi {
 			// value through transient failures. Session-cookie providers can opt out
 			// so an expired login does not display stale quota indefinitely.
 			const retainLastGood = !invalidated && providerImpl?.retainLastGoodOnFailure !== false;
-			const lastGood = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
+			const lastGood = retainLastGood ? this.#deps.cache.lastGood(reportKey) : null;
 			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
 			const backoffJitter = failureBackoffMs * (Math.random() * 0.5 - 0.25);
 			const coolDown = Date.now() + failureBackoffMs + backoffJitter;
@@ -605,9 +677,13 @@ export class UsageService implements UsageApi {
 			if (recoveryEpoch === this.#deps.cache.recoveryEpoch(request.provider)) {
 				// The cooldown owns its reason. A subsequent process can explain a cached
 				// rejection without resolving the stored reference again for display.
-				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
+				const key = reportKey === cacheKey ? failureKey : this.#deps.cache.failureKey(reportKey);
+				if (key !== failureKey && request.credentialId !== undefined) {
+					this.#rowFailureKeys.set(`${request.provider}:${request.credentialId}`, key);
+				}
+				this.#deps.cache.set(key, { value: result, expiresAt: coolDown });
 			}
-			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown });
+			if (!invalidated) this.#deps.cache.set(reportKey, { value: lastGood, expiresAt: coolDown });
 			return lastGood;
 		})().finally(() => {
 			this.#usageRequestInFlight.delete(cacheKey);

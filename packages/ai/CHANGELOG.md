@@ -9,6 +9,7 @@
 ### Fixed
 
 - A saved-reset listing or spend that the provider rate-limits now says so (`reset lookup throttled, HTTP 429; not a usage limit`) instead of a generic load failure, and every failed Claude reset discovery is logged with its cause.
+- Codex plan usage now retries once with a refreshed token when OpenAI rejects a saved login before its token expires.
 
 ## [19.6.1] - 2026-12-14
 

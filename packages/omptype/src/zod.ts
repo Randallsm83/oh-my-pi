@@ -41,7 +41,10 @@ export type ZodLikeSafeParseResult<Out> =
 	| { success: false; error: { message: string; issues: ZodLikeIssue[] } };
 
 /** A callable omptype schema carrying the Zod-v4-style fluent surface. */
-export interface ZodLikeSchema<out Out> extends Type<Out, unknown> {
+export type ZodLikeSchema<Out> = Type<Out, unknown> & ZodMethods<Out>;
+
+// Keep Type as an intersection member so tool schemas use its declared output variance.
+interface ZodMethods<out Out> {
 	readonly _output: Out;
 	/** @internal Used while composing object property IR. */
 	readonly isOptional: boolean;
@@ -57,7 +60,7 @@ export interface ZodLikeSchema<out Out> extends Type<Out, unknown> {
 	optional(): ZodLikeSchema<Out | undefined> & OptionalSchemaMarker;
 	nullable(): ZodLikeSchema<Out | null>;
 	default(value: Exclude<Out, undefined> | (() => Exclude<Out, undefined>)): ZodLikeSchema<Exclude<Out, undefined>>;
-	describe(description: string): ZodLikeSchema<Out>;
+	describe(description: string): this;
 	refine(predicate: (value: Out) => unknown, messageOrOptions?: string | RefineOptions): ZodLikeSchema<Out>;
 	superRefine(refinement: (value: Out, ctx: SuperRefineContext) => void): ZodLikeSchema<Out>;
 	trim(): ZodLikeSchema<Out>;
@@ -352,14 +355,16 @@ function decorateUnknown(schema: Decoratable<unknown>): ZodLikeSchema<unknown> {
 export type infer<T> = T extends { readonly _output: infer Out } ? Out : never;
 
 type SchemaOutput<Schema> = Schema extends { readonly _output: infer Out } ? Out : never;
-type Shape = Readonly<Record<string, ZodLikeSchema<unknown>>>;
+// Composition needs the embedded schema and Zod metadata, not Type.out's recursive fluent methods.
+type ComposableSchema = EmbeddableSchema & Pick<ZodMethods<unknown>, "_output" | "isOptional">;
+type Shape = Readonly<Record<string, ComposableSchema>>;
 type ObjectOutput<S extends Shape> = {
 	-readonly [K in keyof S as S[K] extends OptionalSchemaMarker ? never : K]: SchemaOutput<S[K]>;
 } & {
 	-readonly [K in keyof S as S[K] extends OptionalSchemaMarker ? K : never]?: SchemaOutput<S[K]>;
 };
 type Simplify<T> = { [K in keyof T]: T[K] };
-type UnionOutput<Schemas extends readonly ZodLikeSchema<unknown>[]> = SchemaOutput<Schemas[number]>;
+type UnionOutput<Schemas extends readonly ComposableSchema[]> = SchemaOutput<Schemas[number]>;
 
 function objectSchema<const S extends Shape>(shape: S): ZodLikeSchema<ObjectOutput<S>> {
 	const props: PropIR[] = [];
@@ -391,9 +396,7 @@ const enumSchema = <const Values extends readonly [string, ...string[]]>(
 };
 
 export { enumSchema as enum };
-export const union = <
-	const Schemas extends readonly [ZodLikeSchema<unknown>, ZodLikeSchema<unknown>, ...ZodLikeSchema<unknown>[]],
->(
+export const union = <const Schemas extends readonly [ComposableSchema, ComposableSchema, ...ComposableSchema[]]>(
 	schemas: Schemas,
 ): ZodLikeSchema<UnionOutput<Schemas>> =>
 	decorate(schemaFromIR({ k: "union", members: schemas.map(schema => embed(schema)) }));

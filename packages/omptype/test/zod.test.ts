@@ -9,10 +9,10 @@ type Assert<T extends true> = T;
 
 const typedUser = z.object({
 	name: z.string(),
-	nickname: z.string().optional(),
+	nickname: z.string().optional().describe("Preferred name"),
 	score: z.number().optional().default(10),
 	tags: z.array(z.string()),
-});
+}) satisfies Type;
 type _UserInference = Assert<
 	Eq<z.infer<typeof typedUser>, { name: string; nickname?: string | undefined; score: number; tags: string[] }>
 >;

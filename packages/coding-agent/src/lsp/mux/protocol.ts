@@ -3,8 +3,8 @@
  * client connector in `lsp/client.ts`.
  *
  * One `lsp` unit is one language-server process. A client calls
- * {@link LSP_ACQUIRE_METHOD} to pick an instance key (the first instance of
- * its server identity with no attached session), `open`s that unit, and
+ * {@link LSP_ACQUIRE_METHOD} to pick an instance key (shared for compatible
+ * TypeScript sessions, otherwise the first free instance), `open`s that unit, and
  * `attach`es with the returned token as channel. The tunnel then carries
  * plain Content-Length-framed LSP JSON-RPC plus the private `omp/mux*`
  * methods below.
@@ -22,8 +22,8 @@ export const LSP_MODULE_VERSION = 1;
 export const LSP_STARTUP_MAX_MS = TOOL_TIMEOUTS.lsp.max * 1_000;
 
 /**
- * `call("lsp", LSP_ACQUIRE_METHOD, LspServerParams)`: reserve the first free
- * instance of the server identity. Result: {@link LspAcquireResult}.
+ * `call("lsp", LSP_ACQUIRE_METHOD, LspServerParams)`: reserve an instance
+ * of the server identity. Result: {@link LspAcquireResult}.
  */
 export const LSP_ACQUIRE_METHOD = "acquire";
 
@@ -97,6 +97,8 @@ export interface LspServerParams {
 	 * it was started with are part of its identity.
 	 */
 	initializationOptions?: unknown;
+	/** Opt in to sharing a TypeScript process across sessions with isolated full-document overlays. */
+	typescript?: { settings: Record<string, unknown>; watchFiles: boolean; languageId?: string };
 }
 
 /** `open` params of an `lsp` unit. */
@@ -118,7 +120,7 @@ export interface LspAcquireResult {
 }
 
 /** Identity inputs besides `command`; {@link LspIdentitySplit} names those that differ. */
-export type LspIdentityField = "args" | "cwd" | "env" | "initializationOptions";
+export type LspIdentityField = "args" | "cwd" | "env" | "initializationOptions" | "typescript";
 
 /**
  * Why a server got a new identity while units of the same command already run in
@@ -130,17 +132,17 @@ export interface LspIdentitySplit {
 	differsFrom: string;
 	/** Inputs whose values differ. */
 	fields: LspIdentityField[];
-	/** Differing key paths inside `env` and `initializationOptions`, prefixed with the field name. */
+	/** Differing key paths inside structured inputs, prefixed with the field name. */
 	keys: string[];
 }
 
-/** The identity inputs of `a` and `b` that differ, by field and (for `env`, `initializationOptions`) key path. */
+/** The identity inputs of `a` and `b` that differ, by field and key path. */
 export function diffServerIdentity(a: LspServerParams, b: LspServerParams): Pick<LspIdentitySplit, "fields" | "keys"> {
 	const fields: LspIdentityField[] = [];
 	const keys: string[] = [];
 	if (stableStringifyJson(a.args) !== stableStringifyJson(b.args)) fields.push("args");
 	if (a.cwd !== b.cwd) fields.push("cwd");
-	for (const field of ["env", "initializationOptions"] as const) {
+	for (const field of ["env", "initializationOptions", "typescript"] as const) {
 		const before = keys.length;
 		diffKeyPaths(a[field] ?? {}, b[field] ?? {}, field, keys);
 		if (keys.length > before) fields.push(field);
@@ -185,20 +187,20 @@ export function lspInstanceKey(identity: string, index: number): string {
  * Absent options key like `{}`, which is what the client sends when its
  * config has none.
  *
+ * Concurrent TypeScript sessions must also agree on workspace settings,
+ * file-watching capabilities and language overrides. Append this input only
+ * for opted-in clients so exclusive clients retain their existing unit keys.
+ *
  * Object keys are sorted at every depth so insertion order never splits one
  * identity in two, and the parts are JSON-encoded so no separator can be
  * forged from a value (`["--log-level", "4"]` stays distinct from
  * `["--log-level 4"]`). The canonical identity is SHA-256 hashed because the
- * key is the unit key shown on the board and in logs; raw environment values
- * and initialization options can contain credentials and must not leak.
+ * key is the unit key shown on the board and in logs; environment values,
+ * initialization options and workspace settings can contain credentials.
  */
 export function muxServerKey(params: LspServerParams): string {
-	const identity = stableStringifyJson([
-		params.command,
-		params.args,
-		params.cwd,
-		params.env ?? {},
-		params.initializationOptions ?? {},
-	]);
+	const inputs = [params.command, params.args, params.cwd, params.env ?? {}, params.initializationOptions ?? {}];
+	if (params.typescript !== undefined) inputs.push(params.typescript);
+	const identity = stableStringifyJson(inputs);
 	return `sha256:${Bun.SHA256.hash(identity, "hex")}`;
 }

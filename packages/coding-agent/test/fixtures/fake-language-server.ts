@@ -3,11 +3,12 @@
  * Content-Length-framed JSON-RPC and exposes its own observations through
  * private methods:
  *
- * - `fake/state` (request): pid, ppid, initialize count, open/closed documents,
+ * - `fake/state` (request): pid, ppid, initialize count, open texts by URI, closed URIs,
  *   every request id it received, and the `FAKE_LS_MARK` / `OMP_DAEMON_DIR`
  *   values of its own environment.
  * - `fake/echo` (request, `{ value, hold? }`): answers `{ value }`; with `hold`
  *   the answer waits for a `fake/release` notification.
+ * - `fake/publish` (request): publish diagnostics for the current document, optionally on release.
  * - `fake/drain` (request): answers once every held echo has been answered.
  * - `fake/split` (request, `{ value }`): answers `{ value }` written in two
  *   chunks with a pause between them.
@@ -18,25 +19,29 @@ interface Message {
 	jsonrpc: "2.0";
 	id?: string | number;
 	method?: string;
-	params?: Record<string, unknown>;
+	params?: {
+		code?: number;
+		value?: unknown;
+		hold?: boolean;
+		id?: string | number;
+		reportUri?: string;
+		textDocument?: { uri: string; text?: string; version?: number };
+		contentChanges?: { text: string }[];
+	};
 }
 
 let initializeCount = 0;
-const openDocuments = new Set<string>();
+const openDocuments = new Map<string, string>();
+const versions = new Map<string, number>();
 const closedDocuments: string[] = [];
 const requestIds: Array<string | number> = [];
 const held: Array<() => void> = [];
 const drains: Array<() => void> = [];
+let commandId: string | number | undefined;
 
 function frame(message: unknown): Buffer {
 	const body = Buffer.from(JSON.stringify(message), "utf8");
 	return Buffer.concat([Buffer.from(`Content-Length: ${body.byteLength}\r\n\r\n`, "latin1"), body]);
-}
-
-function documentUri(params: Record<string, unknown>): string | undefined {
-	const document = params.textDocument;
-	if (typeof document !== "object" || document === null || !("uri" in document)) return undefined;
-	return typeof document.uri === "string" ? document.uri : undefined;
 }
 
 function respond(id: string | number, result: unknown): void {
@@ -51,6 +56,8 @@ function settleDrains(): void {
 async function handle(message: Message): Promise<void> {
 	const params = message.params ?? {};
 	if (message.id === undefined) {
+		const uri = params.textDocument?.uri;
+		if (uri && params.textDocument?.version !== undefined) versions.set(uri, params.textDocument.version);
 		switch (message.method) {
 			case "exit":
 				process.exit(0);
@@ -58,20 +65,33 @@ async function handle(message: Message): Promise<void> {
 			case "fake/exit":
 				process.exit(typeof params.code === "number" ? params.code : 1);
 				break;
+			case "$/cancelRequest":
+				if (commandId !== undefined && params.id === commandId) {
+					process.stdout.write(frame({ jsonrpc: "2.0", id: "apply", method: "workspace/applyEdit", params: {} }));
+					respond(commandId, null);
+					commandId = undefined;
+				}
+				break;
 			case "fake/release":
 				for (const release of held.splice(0)) release();
 				settleDrains();
 				break;
-			case "textDocument/didOpen": {
-				const uri = documentUri(params);
-				if (uri) openDocuments.add(uri);
+			case "textDocument/didOpen":
+				if (uri && params.textDocument?.text !== undefined) openDocuments.set(uri, params.textDocument.text);
+				break;
+			case "textDocument/didChange": {
+				const text = params.contentChanges?.at(-1)?.text;
+				if (uri && openDocuments.has(uri) && text !== undefined) openDocuments.set(uri, text);
 				break;
 			}
 			case "textDocument/didClose": {
-				const uri = documentUri(params);
 				if (!uri) break;
 				openDocuments.delete(uri);
+				versions.delete(uri);
 				closedDocuments.push(uri);
+				process.stdout.write(
+					frame({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics: [] } }),
+				);
 				break;
 			}
 		}
@@ -93,7 +113,7 @@ async function handle(message: Message): Promise<void> {
 				pid: process.pid,
 				ppid: process.ppid,
 				initializeCount,
-				open: [...openDocuments],
+				open: Object.fromEntries(openDocuments),
 				closed: closedDocuments,
 				requestIds,
 				env: {
@@ -102,6 +122,25 @@ async function handle(message: Message): Promise<void> {
 				},
 			});
 			return;
+		case "workspace/executeCommand":
+			commandId = id;
+			return;
+		case "fake/publish": {
+			const uri = params.textDocument?.uri;
+			if (!uri) throw new Error("fake/publish needs a document URI");
+			const report = {
+				uri: params.reportUri ?? uri,
+				version: params.reportUri ? undefined : versions.get(uri),
+				diagnostics: [{ message: openDocuments.get(uri) }],
+			};
+			const publish = () => {
+				process.stdout.write(frame({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: report }));
+			};
+			if (params.hold) held.push(publish);
+			else publish();
+			respond(id, null);
+			return;
+		}
 		case "fake/echo":
 			if (params.hold === true) {
 				held.push(() => respond(id, { value: params.value }));

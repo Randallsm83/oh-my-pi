@@ -19,6 +19,7 @@
 
 - Open sessions resume saving across compatible daemon restarts. Automatic upgrades wait for busy tools, project moves and writers that cannot reconnect.
 - Shared language servers now stay available for reuse for one minute instead of five after their last client disconnects.
+- Concurrent sessions using the same TypeScript workspace and settings share one language server. Each session keeps its own text for files it has open; a file only another session has open is read from that session's copy rather than from disk.
 - Advisor notes raised while the agent is mid-run now reach it at its next tool step instead of being held until the run finishes; non-blockers still never interrupt.
 - Advisors may now raise a `concern` while the agent is mid-turn when it would change the agent's next steps; it reaches the agent at its next tool step without interrupting.
 

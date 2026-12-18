@@ -73,6 +73,11 @@ export interface ComputerController {
 	 * user's Escape stops stay, and the next call opens a new session.
 	 */
 	reset(): Promise<void>;
+	/**
+	 * Whether a desktop session exists now: handles, frames, refs or control that end with this process. A
+	 * controller without the method is taken to hold one.
+	 */
+	hasSession?(): boolean;
 	/** Ends the controller for good when its agent session is disposed; later calls fail. */
 	close(): Promise<void>;
 }
@@ -226,6 +231,10 @@ export class ComputerSupervisor implements ComputerController {
 		this.#timeouts = timeouts;
 		this.#callSessionTool = callSessionTool;
 		this.#escapeStops = escapeStops;
+	}
+
+	hasSession(): boolean {
+		return this.#worker !== undefined;
 	}
 
 	/** Whether the user pressed Escape since their latest message; read live, so a stop no run reported still counts. */

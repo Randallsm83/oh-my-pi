@@ -23,6 +23,8 @@ When the terminal shows **Parked**, the interactive process has exited. Type to 
 
 Drafts, active work, open browser or computer sessions, unknown extensions and uncertain journal ownership keep the session awake. So does the embedded persistent shell once a command has run in it, even after that command finishes: its variables and functions live in the interactive process. With `bash.userShell`, commands run in a fresh external shell and do not keep the tab awake; a bare `cd` still runs in the persistent shell and does. A changed or missing journal is never replaced with a new conversation. If a retained worker dies or Python permissions change, reset that eval kernel explicitly before using it again.
 
+An extension keeps a tab awake unless it registered for hibernation; the status line names it. To vouch for one that keeps nothing a `--resume` does not rebuild, list it in `OMP_HIBERNATE_SAFE_EXTENSIONS`: `;`-separated globs over the extension's path with forward slashes, for example `**/plugins/node_modules/superpowers/.pi/extensions/superpowers.ts`.
+
 A tab with no saved conversation, or with a debug session open, also stays awake. MCP servers are disconnected when a tab parks and reconnect on wake, so anything a server kept in memory starts over. While any tab is parked, `/move` in other tabs is refused and a daemon upgrade waits until that tab wakes or closes. If the daemon stops while a tab is parked, that tab cannot wake: close it with Ctrl+D and reopen the session with `--resume`. Close parked tabs before replacing the `omp` binary; a wake would run the new build against workers started by the old one.
 
 ## Bash visualization

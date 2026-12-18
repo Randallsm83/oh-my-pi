@@ -1,4 +1,3 @@
-import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Extension, ExtensionHibernationStatus, ExtensionWakeSource } from "../extensibility/extensions/types";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
@@ -75,6 +74,17 @@ function watchList({ sessionId, extensions }: ExtensionSession) {
 	return { sessionId, pid: process.pid, sources };
 }
 
+/**
+ * Whether the user vouched for an extension that registered nothing: `OMP_HIBERNATE_SAFE_EXTENSIONS` holds
+ * `;`-separated globs over its path with forward slashes. Vouching says a `--resume` rebuilds all it keeps.
+ */
+function vouchedFor(file: string): boolean {
+	for (const pattern of (process.env.OMP_HIBERNATE_SAFE_EXTENSIONS ?? "").split(";")) {
+		if (pattern.trim() && new Bun.Glob(pattern.trim()).match(file)) return true;
+	}
+	return false;
+}
+
 export function extensionsBlocker(): string | undefined {
 	const link = clientLink();
 	if (!link) return undefined;
@@ -84,6 +94,9 @@ export function extensionsBlocker(): string | undefined {
 	if (session.busy) return "Extension work in progress";
 	for (const extension of session.extensions) {
 		const policy = extension.hibernation;
+		const file = extension.path.replaceAll("\\", "/");
+		// The last three segments tell one plugin's `index.js` from another's.
+		const name = file.split("/").slice(-3).join("/");
 		try {
 			if (
 				policy &&
@@ -95,12 +108,13 @@ export function extensionsBlocker(): string | undefined {
 			) {
 				return "Invalid extension hibernation policy";
 			}
+			if (!policy && vouchedFor(file)) continue;
 			const reason = policy ? policy.blocker?.(session.sessionId) : "hibernation not supported";
 			if (reason === undefined) continue;
 			const detail = typeof reason === "string" && reason.trim() ? reason : "invalid hibernation veto";
-			return sanitizeDisplayLine(`Extension ${path.basename(extension.path)}: ${detail}`);
+			return sanitizeDisplayLine(`Extension ${name}: ${detail}`);
 		} catch {
-			return sanitizeDisplayLine(`Extension ${path.basename(extension.path)} readiness check failed`);
+			return sanitizeDisplayLine(`Extension ${name} readiness check failed`);
 		}
 	}
 	if (state.prepared !== undefined) {

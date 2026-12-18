@@ -62,6 +62,32 @@ describe("extension hibernation", () => {
 		expect(extensionsBlocker()).toContain("<inline-2>");
 	});
 
+	it("lets an unregistered extension park only when the user vouched for its path, and names it otherwise", async () => {
+		const runtime = new ExtensionRuntime();
+		const bus = new EventBus();
+		const client: Link = new Link(frame => void host.receive(frame));
+		const host: Link = new Link(frame => void client.receive(frame));
+		attachClient(client, undefined);
+		initExtensionsClient(client);
+		const vendor = "C:\\Users\\me\\.omp\\plugins\\cache\\plugins\\pack___pack___1.2.3\\pi-extension\\index.js";
+		const extensions = [await loadExtensionFromFactory(() => {}, process.cwd(), bus, runtime, vendor)];
+		bindExtensionSession(() => ({ extensions, sessionId: "session", busy: false }));
+		await host.call("extensions.ready");
+		const saved = process.env.OMP_HIBERNATE_SAFE_EXTENSIONS;
+		try {
+			delete process.env.OMP_HIBERNATE_SAFE_EXTENSIONS;
+			expect(extensionsBlocker()).toContain("pack___pack___1.2.3/pi-extension/index.js");
+			process.env.OMP_HIBERNATE_SAFE_EXTENSIONS = "**/other___*/**;**/pack___pack___*/hooks/index.js";
+			expect(extensionsBlocker()).toContain("hibernation not supported");
+			process.env.OMP_HIBERNATE_SAFE_EXTENSIONS =
+				"**/other___*/**; **/plugins/pack___pack___*/pi-extension/index.js";
+			expect(extensionsBlocker()).toBeUndefined();
+		} finally {
+			if (saved === undefined) delete process.env.OMP_HIBERNATE_SAFE_EXTENSIONS;
+			else process.env.OMP_HIBERNATE_SAFE_EXTENSIONS = saved;
+		}
+	});
+
 	it("holds delivery across commit, resumes once after a veto, and rejects a stale snapshot", async () => {
 		const runtime = new ExtensionRuntime();
 		const bus = new EventBus();

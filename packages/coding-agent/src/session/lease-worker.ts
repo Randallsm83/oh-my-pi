@@ -143,10 +143,10 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 		if (!daemon) return null;
 	}
 	const client = daemon;
-	if (request.method === "claim" && !listener) await listen(client);
+	if ((request.method === "claim" || request.method === "takeJournal") && !listener) await listen(client);
 	// A released handle is gone even if its reply is lost. Never re-enroll it on another connection.
 	if (request.method === "release") claims.delete(request.params.key);
-	changingClaims = request.method === "release" || request.method === "claim";
+	changingClaims = request.method === "release" || request.method === "claim" || request.method === "takeJournal";
 	let result: unknown;
 	try {
 		result = await client.call<unknown>(SESSION_LEASES_KIND, request.method, request.params);
@@ -156,6 +156,16 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 		throw error;
 	} finally {
 		changingClaims = false;
+	}
+	if (request.method === "offerJournal" || request.method === "cancelJournal" || request.method === "takeJournal") {
+		if (result !== true) throw new Error("Daemon refused journal handoff");
+		if (request.method === "takeJournal") {
+			const { profile, id, file, cwd, directories, publish } = request.params;
+			const key = `session:${id}`;
+			claims.set(key, { profile, key, session: { id, file, cwd, directories } });
+			claims.set(`publish:${publish}`, { profile, key: `publish:${publish}` });
+		}
+		return true;
 	}
 	if (request.method === "release") return undefined;
 	if (request.method === "updateOwner") {
@@ -183,6 +193,8 @@ async function request(message: LeaseRequest): Promise<void> {
 			reply = { result: await call(message) };
 		} catch (error) {
 			if (lost || error instanceof DaemonRejectedError) throw error;
+			// A one-use grant cannot be replayed safely after an ambiguous transport failure.
+			if (message.method === "takeJournal" || message.method === "offerJournal") throw error;
 			if (!recovering && daemon) disconnected(daemon);
 			if (recovering) await recovering;
 			if (lost) throw error;

@@ -92,6 +92,8 @@ import {
 	resolveTrustedExtensionPaths,
 } from "./extensibility/extensions/session-discovery";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
+import { bindEvalOwner, clientLink, wakeCheckpoint } from "./hibernate/link";
+import { holdWakeInput } from "./hibernate/terminal";
 import {
 	scheduleMarketplaceAutoUpdate,
 	type MarketplaceAutoUpdateOptions,
@@ -735,11 +737,14 @@ async function runInteractiveMode(
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
 ): Promise<void> {
+	const idle = clientLink();
+	if (idle) bindEvalOwner(() => session.getEvalKernelOwnerId());
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
 	// Interactive-only graph boundary; login dialogs and overlays load on first real use.
 	const { InteractiveMode: InteractiveModeConstructor } = await import("./modes/interactive-mode");
 	let mode: InteractiveMode;
+	let releaseKeys: (() => void) | undefined;
 	try {
 		// The interactive mode adopts a started frame; a frame still starting would be started twice.
 		await startupLease?.ready;
@@ -754,6 +759,8 @@ async function runInteractiveMode(
 			subagentEventBus,
 		);
 		startupLease?.adopt();
+		// No prepaint composer here: keep keys typed before the editor exists, and replay them once it does.
+		if (idle) releaseKeys = holdWakeInput(mode);
 	} catch (error) {
 		startupLease?.dispose();
 		throw error;
@@ -910,6 +917,11 @@ async function runInteractiveMode(
 			mode.showError(unknownErrorMessage(error));
 		}
 	};
+	// A startup prompt or restored turn runs before the input loop: Esc and steering must reach it.
+	if (startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0 || startupRestore) {
+		releaseKeys?.();
+		releaseKeys = undefined;
+	}
 	if (startupGoal !== undefined) await reportErrors(() => mode.startGoalAtStartup(startupGoal));
 	if (startupRestore) {
 		await reportErrors(async () => {
@@ -939,9 +951,18 @@ async function runInteractiveMode(
 		await reportErrors(() => submitCliPrompt(cliPromptHost, message, { streamingBehavior: "steer" }));
 	}
 	mode.settleStartupRun();
+	if (idle) {
+		// Command boundary: only the supervised interactive runtime has a park endpoint.
+		const { admitParking } = await import("./hibernate/client");
+		await admitParking(idle, mode);
+	}
 
 	while (true) {
-		await submitInteractiveInput(mode, session, await mode.getUserInput());
+		const input = mode.getUserInput();
+		releaseKeys?.();
+		releaseKeys = undefined;
+		await submitInteractiveInput(mode, session, await input);
+		if (idle && !mode.isShuttingDown) await idle.call("activity");
 	}
 }
 
@@ -1352,6 +1373,17 @@ export async function createSessionManager(
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
 	} = {},
 ): Promise<SessionManager | undefined> {
+	const checkpoint = wakeCheckpoint();
+	if (checkpoint) {
+		// No picker, journal repair, continuation following or fallback to a fresh session on wake.
+		const { verifyJournal } = await import("./hibernate/journal-client");
+		const manager = await SessionManager.open(checkpoint.file, parsed.sessionDir, undefined, {
+			throwIfMissing: true,
+			suppressBreadcrumb: true,
+		});
+		await verifyJournal(manager);
+		return manager;
+	}
 	await normalizeSessionIdArg(parsed, cwd);
 	const { sessionDir, sessionId } = parsed;
 	if (parsed.fork) {

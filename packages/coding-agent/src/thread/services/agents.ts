@@ -25,6 +25,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../../irc/bus";
+import { installWorkerMeshPid, meshPid } from "../../irc/mesh";
 import { type AdoptOptions, type AgentReviver, AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { AgentRegistry, type RegistryListener } from "../../registry/agent-registry";
 import { PromptDroppedError, SessionBusyError } from "../../session/agent-session";
@@ -62,6 +63,7 @@ export interface AgentsThreadGlobals {
 	readonly registry: AgentRegistry;
 	readonly lifecycle: AgentLifecycleManager;
 	readonly bus: IrcBus;
+	readonly meshPid: number;
 	readonly bridge: MainSessionBridge;
 }
 
@@ -430,7 +432,7 @@ function mainGlobals(peer: WorkerPeer): AgentsThreadGlobals {
 	) {
 		throw new Error("Agent singletons must be main-thread instances to bridge them into a worker");
 	}
-	return { registry, lifecycle, bus, bridge };
+	return { registry, lifecycle, bus, meshPid: meshPid(), bridge };
 }
 
 function onWorkerExit(peer: WorkerPeer, reason: string): void {
@@ -469,6 +471,7 @@ interface WorkerAgentsGlobals {
 	readonly registry: RemoteAgentRegistry;
 	readonly lifecycle: RemoteAgentLifecycle;
 	readonly bus: RemoteIrcBus;
+	readonly meshPid: number;
 	readonly bridge: SessionBridgeClient;
 }
 
@@ -479,6 +482,7 @@ function isWorkerGlobals(value: unknown): value is WorkerAgentsGlobals {
 		Reflect.get(value, "registry") instanceof RemoteAgentRegistry &&
 		Reflect.get(value, "lifecycle") instanceof RemoteAgentLifecycle &&
 		Reflect.get(value, "bus") instanceof RemoteIrcBus &&
+		Number.isSafeInteger(Reflect.get(value, "meshPid")) &&
 		Reflect.get(value, "bridge") instanceof SessionBridgeClient
 	);
 }
@@ -490,6 +494,7 @@ function bootWorker(globals: unknown): void {
 	AgentRegistry.installGlobal(globals.registry);
 	AgentLifecycleManager.installGlobal(globals.lifecycle);
 	IrcBus.installGlobal(globals.bus);
+	installWorkerMeshPid(globals.meshPid);
 	installPeerBridge(globals.bridge);
 	stopPublishing?.();
 	const bridge = globals.bridge;

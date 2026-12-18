@@ -1,6 +1,5 @@
 import type { EvalStatusEvent, EvalView } from "../tools/details/eval";
 import { isRecord, logger, readLines, Snowflake } from "@oh-my-pi/pi-utils";
-import type { Subprocess } from "bun";
 import { type EvalDisplayOutput, evalImageMetadata } from "./types";
 
 export type KernelRuntimeEnv = Record<string, string | null>;
@@ -37,6 +36,22 @@ export interface KernelExecuteResult {
 	 * kernel died unexpectedly). When false, the kernel remains reusable.
 	 */
 	kernelKilled?: boolean;
+}
+
+/** The runner pipe contract, provided by Bun locally or by the interactive supervisor. */
+export interface KernelProcess {
+	pid: number;
+	exited: Promise<number>;
+	stdout: ReadableStream<Uint8Array>;
+	stderr: ReadableStream<Uint8Array>;
+	stdin: {
+		write(data: string): number | Promise<number>;
+		flush?(): number | Promise<number>;
+		end(): void;
+	};
+	kill(signal: NodeJS.Signals): void;
+	/** A cancelled control request can outlive its caller. Only the runner's done frame permits parking. */
+	requests?: Set<string>;
 }
 
 export interface KernelShutdownResult {
@@ -199,8 +214,7 @@ export function isTimeoutReason(reason: unknown): boolean {
  */
 export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = KernelExecuteOptions> {
 	readonly id: string;
-	#proc: Subprocess | null = null;
-	#stdin: Bun.FileSink | null = null;
+	#proc: KernelProcess | null = null;
 	#alive = true;
 	readonly #died = Promise.withResolvers<void>();
 	#disposed = false;
@@ -222,9 +236,8 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		this.#options = options;
 	}
 
-	setProcess(proc: Subprocess<"pipe", "pipe", "pipe">) {
+	setProcess(proc: KernelProcess) {
 		this.#proc = proc;
-		this.#stdin = proc.stdin;
 		this.#exitedPromise = proc.exited;
 		this.#exitObserved = this.#exitedPromise
 			.then(code => {
@@ -236,8 +249,8 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 			})
 			.catch(() => {});
 
-		this.#startReader(proc.stdout as ReadableStream<Uint8Array>);
-		this.#startStderrDrain(proc.stderr as ReadableStream<Uint8Array>);
+		this.#startReader(proc.stdout);
+		this.#startStderrDrain(proc.stderr);
 	}
 
 	isAlive(): boolean {
@@ -382,6 +395,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		}
 
 		requestWritten = true;
+		this.#proc?.requests?.add(msgId);
 		const transportFailed = (err: unknown) => {
 			if (!pending.settled) {
 				pending.status = "error";
@@ -449,7 +463,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		}
 
 		try {
-			this.#stdin?.end();
+			proc.stdin.end();
 		} catch {
 			/* ignore */
 		}
@@ -515,7 +529,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	}
 
 	async #writeLine(line: string, onWriteFailed?: (err: unknown) => void): Promise<void> {
-		if (!this.#stdin) {
+		if (!this.#proc) {
 			throw new Error(`${this.#options.languageName} kernel stdin is not open`);
 		}
 		if (this.#options.traceIpc) {
@@ -524,10 +538,10 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		// Not awaited: callers' timeouts start after this returns, so a wedged pipe must not block here.
 		// A failed write (sync throw or rejection) is reported through onWriteFailed; the kernel may stay
 		// alive without an exit event.
-		const stdin = this.#stdin;
+		const stdin = this.#proc.stdin;
 		const write = Promise.try(() => stdin.write(`${line}\n`));
 		void write.catch(() => {});
-		void Promise.all([write, Promise.try(() => stdin.flush())]).catch(err => {
+		void Promise.all([write, Promise.try(() => stdin.flush?.())]).catch(err => {
 			logger.debug(`${this.#options.languageName} kernel stdin write failed`, { error: String(err) });
 			onWriteFailed?.(err);
 		});
@@ -594,6 +608,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 	async #handleFrame(frame: Frame): Promise<void> {
 		const rid = frame.id;
 		if (!rid) return;
+		if (frame.type === "done") this.#proc?.requests?.delete(rid);
 		const pending = this.#pending.get(rid);
 		if (!pending) return;
 

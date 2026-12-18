@@ -11,8 +11,9 @@
  *
  * Implementations: `daemon/modules/agents.ts` (room), `irc/mesh.ts` (instance).
  */
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentStatus } from "../registry/agent-hub-types";
-import type { IrcDeliveryReceipt } from "./irc-types";
+import type { IrcDeliveryReceipt, IrcMessage } from "./irc-types";
 
 /** Daemon module kind and `caps` key. */
 export const AGENT_MESH_KIND = "agents";
@@ -66,6 +67,79 @@ export type MeshDown =
 	| { t: "peer"; peer: MeshPeer }
 	| { t: "deliver"; id: string; fromPid: number; from: string; to: string; body: string; progress?: boolean }
 	| { t: "receipt"; id: string; receipt: IrcDeliveryReceipt };
+
+export type MeshUpdate = Extract<MeshDown, { t: "roster" | "peer" }>;
+/** The authenticated transport supplies the sender; the receiving bus always forces local-only delivery. */
+export type MeshMessage = Pick<IrcMessage, "from" | "fromLabel" | "to" | "body" | "progress">;
+export type DeliverMeshMessage = (message: MeshMessage) => Promise<IrcDeliveryReceipt>;
+
+export function isMeshMessage(value: unknown): value is MeshMessage {
+	return (
+		isRecord(value) &&
+		typeof value.from === "string" &&
+		typeof value.to === "string" &&
+		typeof value.body === "string" &&
+		(value.progress === undefined || typeof value.progress === "boolean") &&
+		(value.fromLabel === undefined || typeof value.fromLabel === "string")
+	);
+}
+
+export function isMeshReceipt(value: unknown): value is IrcDeliveryReceipt {
+	return (
+		isRecord(value) &&
+		typeof value.to === "string" &&
+		(value.error === undefined || typeof value.error === "string") &&
+		(value.outcome === "injected" ||
+			value.outcome === "woken" ||
+			value.outcome === "revived" ||
+			value.outcome === "failed")
+	);
+}
+
+function isStatus(value: unknown): value is AgentStatus {
+	return value === "running" || value === "idle" || value === "parked" || value === "aborted";
+}
+
+export function isMeshState(value: unknown): value is MeshState {
+	return (
+		isRecord(value) &&
+		typeof value.project === "string" &&
+		(value.sessionFile === null || typeof value.sessionFile === "string") &&
+		(value.sessionId === undefined || typeof value.sessionId === "string") &&
+		(value.cwd === undefined || typeof value.cwd === "string") &&
+		(value.title === undefined || typeof value.title === "string") &&
+		(value.lastActivity === undefined || typeof value.lastActivity === "number") &&
+		(value.status === "unknown" || isStatus(value.status)) &&
+		Array.isArray(value.agents) &&
+		value.agents.every(
+			agent =>
+				isRecord(agent) &&
+				typeof agent.id === "string" &&
+				typeof agent.sessionFile === "string" &&
+				isStatus(agent.status),
+		)
+	);
+}
+
+function isPeer(value: unknown): value is MeshPeer {
+	return isRecord(value) && Number.isSafeInteger(value.pid) && isMeshState(value);
+}
+
+export function isMeshDown(value: unknown): value is MeshDown {
+	if (!isRecord(value)) return false;
+	switch (value.t) {
+		case "roster":
+			return Array.isArray(value.peers) && value.peers.every(isPeer);
+		case "peer":
+			return isPeer(value.peer);
+		case "deliver":
+			return typeof value.id === "string" && Number.isSafeInteger(value.fromPid) && isMeshMessage(value);
+		case "receipt":
+			return typeof value.id === "string" && isMeshReceipt(value.receipt);
+		default:
+			return false;
+	}
+}
 
 /** Split LF-delimited JSON from a tunnel's byte stream. */
 export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8Array) => void {

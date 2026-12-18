@@ -45,7 +45,7 @@ import { isNativeShell, runNativeShell } from "./cli/native-shell";
 import { isSessionPathArg } from "./cli/flag-tables";
 import { extractProfileFlags } from "./cli/profile-bootstrap";
 import { scanPrepaintArgv } from "./cli/prepaint";
-import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
+import { attachRestartSupervisor, idleSupervised, superviseRestarts } from "./cli/restart-supervisor";
 import {
 	AUTO_UPDATE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
@@ -511,18 +511,25 @@ function runtimeFlagsForRespawn(execArgv: readonly string[]): string[] {
 }
 
 /** Whether this CLI route can enter the terminal UI and use `/restart`. */
-function canRestartFromTerminal(argv: string[]): boolean {
+function terminalSupervisor(argv: string[]): false | "restart" | "idle" {
 	const routed = resolveCliArgv(argv);
 	if ("error" in routed) return false;
 	const [command, ...rest] = routed.argv;
-	if (command === "join" || command === "setup") return true;
+	if (command === "join" || command === "setup") return "restart";
 	if (command !== "launch" && command !== "acp") return false;
 	const { args, terminalAuth } = prepareAcpTerminalAuthArgs(rest);
 	if (command === "acp" && !terminalAuth) return false;
 	const { parseArgs }: typeof LaunchArgs = require("./cli/args");
 	try {
 		const parsed = parseArgs(args);
-		return !parsed.print && parsed.mode === undefined && !parsed.help && !parsed.version;
+		if (parsed.print || parsed.mode !== undefined || parsed.help || parsed.version) return false;
+		return command === "launch" &&
+			!parsed.noSession &&
+			!terminalAuth &&
+			process.stdout.isTTY &&
+			process.env.OMP_HIBERNATE_MS
+			? "idle"
+			: "restart";
 	} catch {
 		// The command owns usage diagnostics and the corresponding exit status.
 		return false;
@@ -630,19 +637,28 @@ export async function runCli(argv: string[]): Promise<void> {
 		return;
 	}
 
-	if (
+	const supervisor =
 		process.platform === "win32" &&
 		isProcessEntry &&
 		Bun.isMainThread &&
 		!supervised &&
 		process.stdin.isTTY === true &&
-		canRestartFromTerminal(resolvedArgv)
-	) {
+		terminalSupervisor(resolvedArgv);
+	if (supervisor) {
 		const { resolveCliEntryCmd }: typeof WorkerClient = require("./subprocess/worker-client");
 		const cmd = resolveCliEntryCmd();
 		if (cmd.length > 1) cmd.splice(1, 0, ...runtimeFlagsForRespawn(process.execArgv));
 		cmd.push(...argv);
-		process.exitCode = await superviseRestarts(cmd, getProgramResumeToken());
+		const idleMs = Number(process.env.OMP_HIBERNATE_MS);
+		if (supervisor === "idle" && Number.isSafeInteger(idleMs) && idleMs >= 1000 && idleMs <= 0x7fffffff) {
+			// Latency boundary: only the opted-in Windows console owner loads retention hosts.
+			const { superviseIdle } = await import("./hibernate/host");
+			process.exitCode = await superviseRestarts(cmd, getProgramResumeToken(), (launch, launcher) =>
+				superviseIdle(launch, launcher, idleMs),
+			);
+		} else {
+			process.exitCode = await superviseRestarts(cmd, getProgramResumeToken());
+		}
 		return;
 	}
 
@@ -674,8 +690,14 @@ export async function runCli(argv: string[]): Promise<void> {
 	// A failed install is reported once the launch has a warning sink (`main.ts`,
 	// `ensureSqliteLockShim`); this module stays free of pi-utils' env snapshot.
 	if (isProcessEntry && !helpOrVersion) installSqliteLockShim();
+	if (idleSupervised) {
+		// Command boundary: connect before launch loads the session, extension and eval factories.
+		const { startClient } = await import("./hibernate/client");
+		await startClient();
+	}
 	let stopStartupComposer: (() => void) | undefined;
 	if (
+		!idleSupervised &&
 		!process.env.PI_TIMING &&
 		process.stdin.isTTY === true &&
 		process.stdout.isTTY === true &&

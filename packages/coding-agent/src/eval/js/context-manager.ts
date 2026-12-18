@@ -10,20 +10,12 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { isRecord, logger, raiseOomScore, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
-import {
-	createWorkerHandle,
-	createWorkerSubprocess,
-	listenWorkerErrors,
-	logWorkerMessage,
-	resolveWorkerSpawnCmd,
-	workerEnvFromParent,
-} from "../../subprocess/worker-client";
-import { registerOnBoard } from "../../daemon/client";
+import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { isMainEvalOwner, isParking } from "../../hibernate/link";
+import { listenWorkerErrors, logWorkerMessage, workerEnvFromParent } from "../../subprocess/worker-client";
 import type { ToolSession } from "../../tools";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { ToolError } from "../../tools/tool-errors";
-import { safeSend as safeSendIpc } from "../../utils/ipc";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../bridge-timeout";
 import { getEnabledEvalPreludes } from "../preludes";
 import {
@@ -35,7 +27,6 @@ import {
 	type SessionOwners,
 	settleSessionReset,
 } from "../executor-base";
-import { shouldDetachKernel } from "../py/spawn-options";
 import { updateEvalState } from "../state";
 import type { CellTouchLog } from "../touch-log";
 import {
@@ -45,6 +36,8 @@ import {
 	parseEvalToolDescriptors,
 } from "../types";
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
+import { spawnJsProcess, WORKER_CLOSE_TIMEOUT_MS } from "./process-worker";
+import { type JsConnection, jsConnection, selectJsConnection } from "./retained-worker";
 import { callSessionTool, describeBridgeCall, type JsStatusEvent } from "./tool-bridge";
 import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
@@ -77,7 +70,7 @@ export interface VmRunState {
 
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
 export interface JsEvalWorkerHandle {
-	mode: "process" | "worker";
+	mode: "process" | "worker" | "retained";
 	send(msg: WorkerInbound): void;
 	onMessage(handler: (msg: WorkerOutbound) => void): () => void;
 	onError(handler: (error: Error) => void): () => void;
@@ -170,6 +163,7 @@ interface JsSession {
 }
 
 interface StartingJsSession extends SessionOwners {
+	retained: boolean;
 	sessionId: string;
 	promise: Promise<JsSession>;
 }
@@ -179,6 +173,8 @@ const startingSessions = new Map<string, StartingJsSession>();
 const resettingSessions = new Map<string, Promise<void>>();
 // Owners of session keys whose worker died outside reset/disposal; the next cell announces the loss.
 const lostSessions = new Map<string, Set<string>>();
+// Host tool calls a cancelled run left behind still act for the session.
+let activeToolCalls = 0;
 // Worker startup (module-graph import + WorkerCore construction) is infrastructure
 // cost, not user compute. Floor it independently of Bun's 5s default per-test timeout
 // so a slow cold-start under load isn't aborted mid-init — terminating a still-
@@ -186,8 +182,6 @@ const lostSessions = new Map<string, Set<string>>();
 // avoiding `vm.runInContext` (see shared/indirect-eval.ts), here surfacing as a
 // SIGILL/SIGSEGV. Callers that pass a larger per-cell budget still dominate.
 const WORKER_INIT_TIMEOUT_MS = 15_000;
-const WORKER_CLOSE_TIMEOUT_MS = 1_000;
-const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
 const productionWorkerFactories: JsEvalWorkerFactories = {
 	spawnProcess: spawnJsProcess,
 	spawnWorker: spawnBunWorker,
@@ -232,6 +226,11 @@ export async function executeInVmContext(options: {
 	runState: VmRunState;
 }): Promise<{ value: unknown }> {
 	const { sessionKey } = options;
+	const connection = jsConnection();
+	const retained = connection
+		? await selectJsConnection(connection, options.session, sessionKey, options.ownerId)
+		: undefined;
+	if (retained && options.sessionId !== sessionKey) throw new Error("Wrong JS session key");
 	const resetting = settleSessionReset(
 		resettingSessions,
 		sessionKey,
@@ -250,6 +249,7 @@ export async function executeInVmContext(options: {
 		options.session,
 		options.timeoutMs,
 		options.ownerId,
+		retained,
 	);
 	if (!options.reset && lostSessions.delete(sessionKey)) {
 		options.runState.onText?.(`${formatKernelRestartNotice("JS worker")}\n`);
@@ -276,8 +276,25 @@ export async function invokeJsTool(
 		signal?: AbortSignal;
 	},
 ): Promise<EvalToolInvokeResult | { ok: true; tools: EvalToolDescriptor[]; missing: string[] }> {
-	const session = sessions.get(options.sessionKey);
+	const connection = jsConnection();
+	const ownerId = options.session.getEvalKernelOwnerId?.() ?? undefined;
+	const retained = connection
+		? await selectJsConnection(connection, options.session, options.sessionKey, ownerId)
+		: undefined;
+	let session = sessions.get(options.sessionKey);
+	// A task can use a kernel-defined tool before the first cell following a wake.
+	if (!session && retained?.lease) {
+		session = await acquireSession(
+			options.sessionKey,
+			{ sessionId: options.sessionKey, cwd: options.session.cwd },
+			options.session,
+			undefined,
+			ownerId,
+			retained,
+		);
+	}
 	if (!session || session.state !== "alive") throw new EvalKernelNotRunningError("JavaScript");
+	if (Boolean(retained) !== (session.worker.mode === "retained")) throw new Error("JS worker ownership mismatch");
 
 	const runId = `tool-${crypto.randomUUID()}`;
 	const { promise, resolve, reject } = Promise.withResolvers<{ value: unknown }>();
@@ -327,24 +344,56 @@ export async function invokeJsTool(
 	return { ok: true, ...parseEvalToolDescriptors(envelope, "js") };
 }
 
+/** Why parking now would cut JS work short, or kill a local (e.g. subagent) worker the supervisor does not hold. */
+export function vmContextBlocker(): string | undefined {
+	if (startingSessions.size || resettingSessions.size) return "JS worker starting or resetting";
+	if (activeToolCalls) return "JS tool callback in progress";
+	for (const session of sessions.values()) {
+		if (session.pending.size) return "JS execution in progress";
+		if (session.worker.mode !== "retained") return "Local JS worker still active";
+	}
+}
+
 /** A retained (or starting) VM can still run timers that write its original workspace. */
 export function hasVmContextOwnedBy(owner: string): boolean {
 	for (const vm of sessions.values()) if (vm.ownerIds.has(owner)) return true;
 	for (const startup of startingSessions.values()) if (startup.ownerIds.has(owner)) return true;
+	if (isMainEvalOwner(owner)) {
+		const connection = jsConnection();
+		if (connection?.lookup || connection?.lease) return true;
+	}
 	return false;
 }
 
 /** Whether `sessionKey` has a retained, live JS worker. */
 export function hasLiveVmContext(sessionKey: string): boolean {
-	return sessions.get(sessionKey)?.state === "alive";
+	if (sessions.get(sessionKey)?.state === "alive") return true;
+	const connection = jsConnection();
+	return connection?.lease?.sessionKey === sessionKey && !connection.failure;
 }
 
 export async function resetVmContext(sessionKey: string): Promise<void> {
 	lostSessions.delete(sessionKey);
 	const session = sessions.get(sessionKey) ?? (await startingSessions.get(sessionKey)?.promise.catch(() => undefined));
-	if (!session) return;
+	if (!session) {
+		const connection = jsConnection();
+		if (connection?.lookup) await connection.lookup;
+		if (connection?.lease?.sessionKey === sessionKey) await connection.release(connection.lease);
+		return;
+	}
 	sessions.delete(sessionKey);
 	await killSession(session, new ToolError("JS context reset"), { force: false });
+}
+
+/** On wake there may be no local context yet to receive the owner's disposal. */
+async function releaseUnattachedWorker(keepSessionId?: string): Promise<void> {
+	if (isParking()) return;
+	const connection = jsConnection();
+	if (!connection) return;
+	if (connection.lookup) await connection.lookup;
+	const lease = connection.lease;
+	if (!lease || lease.sessionKey === keepSessionId) return;
+	if (!sessions.has(lease.sessionKey) && !startingSessions.has(lease.sessionKey)) await connection.release(lease);
 }
 
 export async function disposeAllVmContexts(): Promise<void> {
@@ -360,6 +409,7 @@ export async function disposeAllVmContexts(): Promise<void> {
 	// After the await: a worker that died while startups settled marked its key lost.
 	lostSessions.clear();
 	await Promise.all(all.map(session => killSession(session, new ToolError("JS context disposed"), { force: false })));
+	await releaseUnattachedWorker();
 }
 
 /**
@@ -394,6 +444,8 @@ export async function disposeVmContextsByOwner(ownerId: string, options?: Dispos
 	for (const session of toKill) {
 		if (sessions.get(session.sessionKey) !== session) continue;
 		sessions.delete(session.sessionKey);
+		// A committed park keeps a retained worker for the next runtime: nothing was lost.
+		if (session.worker.mode === "retained" && isParking()) continue;
 		// The owner may return to this session id (switch back): its next cell must hear the VM state is gone.
 		lostSessions.set(session.sessionKey, new Set(session.ownerIds));
 	}
@@ -407,6 +459,7 @@ export async function disposeVmContextsByOwner(ownerId: string, options?: Dispos
 	await Promise.all(
 		toKill.map(session => killSession(session, new ToolError("JS context disposed"), { force: false })),
 	);
+	if (isMainEvalOwner(ownerId)) await releaseUnattachedWorker(keepSessionId);
 }
 
 /**
@@ -595,9 +648,11 @@ async function acquireSession(
 	toolSession: ToolSession,
 	timeoutMs?: number,
 	ownerId?: string,
+	retained?: JsConnection,
 ): Promise<JsSession> {
 	const existing = sessions.get(sessionKey);
 	if (existing && existing.state === "alive") {
+		if (Boolean(retained) !== (existing.worker.mode === "retained")) throw new Error("JS worker ownership mismatch");
 		existing.sessionId = snapshot.sessionId;
 		existing.cwd = snapshot.cwd;
 		existing.packageRoot = snapshot.packageRoot;
@@ -608,6 +663,7 @@ async function acquireSession(
 	}
 	const starting = startingSessions.get(sessionKey);
 	if (starting) {
+		if (Boolean(retained) !== starting.retained) throw new Error("JS worker ownership mismatch");
 		attachSessionOwner(starting, snapshot.sessionId, ownerId);
 		const session = await starting.promise;
 		markJsSessionAlive(session, toolSession, snapshot.packageEnvironment);
@@ -619,11 +675,19 @@ async function acquireSession(
 	const startup = (async (): Promise<JsSession> => {
 		// Attach the message listener before sending init. Both Bun Worker messages
 		// and subprocess IPC can arrive immediately after the evaluator loads.
-		const worker = spawnJsWorker(toolSession.getSessionId?.() ?? undefined);
+		const sessionId = toolSession.getSessionId?.();
+		const kernelId = retained?.lease?.kernelId ?? `js-${Snowflake.next()}`;
+		let worker: JsEvalWorkerHandle;
+		if (retained) {
+			if (!sessionId) throw new Error("Missing JS session identity");
+			worker = retained.open({ sessionId, sessionKey, kernelId, environment: snapshot.packageEnvironment });
+		} else {
+			worker = spawnJsWorker(sessionId ?? undefined);
+		}
 		const session: JsSession = {
 			sessionKey,
 			sessionId: snapshot.sessionId,
-			kernelId: `js-${Snowflake.next()}`,
+			kernelId,
 			cwd: snapshot.cwd,
 			packageRoot: snapshot.packageRoot,
 			packageEnvironment: snapshot.packageEnvironment,
@@ -649,7 +713,7 @@ async function acquireSession(
 				// would make synchronous user code impossible to cancel.
 				const failed = session.worker;
 				await failed.terminate().catch(() => undefined);
-				if (failed.mode === "worker") {
+				if (failed.mode !== "process") {
 					throw new Error(
 						`Failed to initialize isolated JS eval worker: ${error instanceof Error ? error.message : String(error)}`,
 						{ cause: error },
@@ -673,6 +737,7 @@ async function acquireSession(
 		return session;
 	})();
 	startingSession = {
+		retained: Boolean(retained),
 		ownerIds: new Set(),
 		hasFallbackOwner: false,
 		sessionId: snapshot.sessionId,
@@ -813,6 +878,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 	}
 	const ctrl = new AbortController();
 	pending.toolCalls.set(msg.id, { controller: ctrl, name: msg.name, args: msg.args });
+	activeToolCalls++;
 	try {
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.toolSession,
@@ -831,6 +897,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 	} catch (error) {
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalErrorPayload(error) } });
 	} finally {
+		activeToolCalls--;
 		pending.toolCalls.delete(msg.id);
 		// Last call of a run whose worker result was withheld: settle it now.
 		const held = pending.heldResult;
@@ -1041,69 +1108,6 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 			{ cause: error },
 		);
 	}
-}
-
-function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
-	const spawned = createWorkerSubprocess<WorkerOutbound>({
-		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true }),
-		env: jsKernelEnv(workerEnvFromParent()),
-		exitLabel: "JS eval worker",
-		detached: shouldDetachKernel(process.platform),
-		reportCleanExit: true,
-		unref: false,
-	});
-	const pid = spawned.proc.pid;
-	raiseOomScore(pid);
-	const board = registerOnBoard({
-		kind: "external",
-		scope: { kind: "session", id: sessionId || `process-${process.pid}` },
-		key: `js-eval:${pid}`,
-		label: "js eval",
-		pid,
-	});
-	// Exit covers every teardown path: close, terminate, and crashes.
-	void spawned.proc.exited.finally(() => board.dispose());
-	const base = createWorkerHandle<WorkerInbound, WorkerOutbound>(spawned, message =>
-		safeSendIpc(spawned.proc, message, "js-eval"),
-	);
-	return {
-		mode: "process",
-		send: message => base.send(message),
-		onMessage: handler => base.onMessage(handler),
-		onError: handler => base.onError(handler),
-		async close() {
-			const { promise, resolve } = Promise.withResolvers<boolean>();
-			let settled = false;
-			let unsubscribe = (): void => {};
-			const finish = (value: boolean): void => {
-				if (settled) return;
-				settled = true;
-				if (timeout) clearTimeout(timeout);
-				unsubscribe();
-				resolve(value);
-			};
-			unsubscribe = base.onMessage(message => {
-				if (message.type !== "closed") return;
-				void base.terminate().finally(() => finish(true));
-			});
-			const timeout = setTimeout(() => finish(false), WORKER_CLOSE_TIMEOUT_MS);
-			base.send({ type: "close" });
-			return await promise;
-		},
-		async terminate() {
-			await base.terminate();
-			// Bun hands the child's IPC messages to `ipc` until the channel closes, a SIGKILLed
-			// child's included; wait for that so its last output reaches the handlers. Bounded: a
-			// descendant that inherited the channel could keep it open.
-			const bound = Promise.withResolvers<void>();
-			const timer = setTimeout(bound.resolve, WORKER_CLOSE_TIMEOUT_MS);
-			try {
-				await Promise.race([spawned.disconnected, bound.promise]);
-			} finally {
-				clearTimeout(timer);
-			}
-		},
-	};
 }
 
 /**

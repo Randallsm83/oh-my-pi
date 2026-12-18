@@ -119,8 +119,8 @@ let idleTimeoutMs: number | null = null;
 let idleCheckInterval: NodeJS.Timeout | null = null;
 const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
 
-// Shared server mode: language servers hosted by the omp daemon's `lsp` module, one
-// per attached client; a released server lingers for reuse until its idle policy stops it.
+// Shared server mode: the daemon hosts language servers, multiplexing compatible
+// TypeScript clients and keeping released processes warm until the idle policy stops them.
 // The newest hold decides; with none it is off, so embedders and tests that drive
 // getOrCreateClient directly never touch the daemon. Each process-binding SDK
 // session holds it from its `lsp.shared` setting until disposed, then hands it back to
@@ -266,12 +266,13 @@ function tunnelTransport(
 }
 
 /**
- * Attach to a daemon-shared language server: reserve a free instance of the
+ * Attach to a daemon-shared language server: reserve an instance of the
  * server identity, open (find-or-start) its unit, and tunnel to it. Returns
  * null (after a debug log) when the daemon is unavailable or lacks the `lsp`
  * module, so the caller falls back to a process-local spawn.
  */
 async function connectSharedLspTransport(opts: {
+	config: ServerConfig;
 	command: string;
 	args: string[];
 	cwd: string;
@@ -290,6 +291,17 @@ async function connectSharedLspTransport(opts: {
 			initializationOptions: opts.initializationOptions,
 			spawnEnv: workerEnvFromParent(opts.env),
 		};
+		const { config } = opts;
+		if (
+			matchesServerCommand(config, TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE) ||
+			(opts.args.includes("--lsp") && matchesServerCommand(config, TYPESCRIPT_NATIVE_BASENAME_RE))
+		) {
+			params.typescript = {
+				settings: config.settings ?? {},
+				watchFiles: config.watchFiles !== false,
+				languageId: config.languageId,
+			};
+		}
 		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
 		// reservation or lease this process can never drop. Abort is checked between steps.
 		const reservation = await daemon.call<LspAcquireResult>(LSP_MODULE_KIND, LSP_ACQUIRE_METHOD, params);
@@ -1465,16 +1477,21 @@ export function isRustAnalyzerClient(client: LspClient): boolean {
 }
 
 const TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE = /^typescript-language-server(?:\.cmd|\.exe)?$/i;
+const TYPESCRIPT_NATIVE_BASENAME_RE = /^(?:tsc|tsgo)(?:\.cmd|\.exe)?$/i;
 
 /** `typescript-language-server`'s error log line when its tsserver child exits. */
 const TSSERVER_EXIT_LOG = /^\[tsclient\] \[tsserver\] Exited(?:\. Code: | with error\. )/;
 
-export function isTypeScriptLanguageServerClient(client: LspClient): boolean {
-	const { command, resolvedCommand } = client.config;
+function matchesServerCommand(config: ServerConfig, pattern: RegExp): boolean {
+	const { command, resolvedCommand } = config;
 	return (
-		TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE.test(commandBasename(command)) ||
-		(resolvedCommand !== undefined && TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE.test(commandBasename(resolvedCommand)))
+		pattern.test(commandBasename(command)) ||
+		(resolvedCommand !== undefined && pattern.test(commandBasename(resolvedCommand)))
 	);
+}
+
+export function isTypeScriptLanguageServerClient(client: LspClient): boolean {
+	return matchesServerCommand(client.config, TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE);
 }
 
 function recordClientExit(client: LspClient, error: Error): void {
@@ -1614,6 +1631,7 @@ function clientKey(config: ServerConfig, cwd: string): string {
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
+		config.watchFiles !== false,
 	]);
 	return `${spawnCommand}:${cwd}:${identity}`;
 }
@@ -1675,7 +1693,13 @@ export function shutdownStaleClients(
 		const stale = Array.from(clients.values()).filter(
 			client => path.resolve(clientSessionCwd(client)) === resolvedCwd && !fresh.has(client.name),
 		);
-		const results = await Promise.all(stale.map(client => shutdownClientServer(client)));
+		const results = await Promise.all(
+			stale.map(client =>
+				client.proc.sharedMux && isTypeScriptLanguageServerClient(client)
+					? shutdownClientInstance(client)
+					: shutdownClientServer(client),
+			),
+		);
 		const failed = stale.filter((_client, index) => results[index] !== true);
 		if (failed.length > 0) {
 			throw new Error(
@@ -1806,7 +1830,15 @@ export async function getOrCreateClient(
 		// to a private spawn so LSP never regresses on daemon trouble.
 		const sharedProc =
 			isSharedLspEnabled() && command === baseCommand
-				? await connectSharedLspTransport({ command, args, cwd: workspaceRoot, env, initializationOptions, signal })
+				? await connectSharedLspTransport({
+						config,
+						command,
+						args,
+						cwd: workspaceRoot,
+						env,
+						initializationOptions,
+						signal,
+					})
 				: null;
 		const proc =
 			sharedProc ??

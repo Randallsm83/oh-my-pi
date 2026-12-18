@@ -19,6 +19,8 @@ import {
 	type LspAcquireResult,
 	type LspServerParams,
 	lspInstanceKey,
+	MUX_DIAGNOSTIC_WAIT_METHOD,
+	MUX_RESTART_METHOD,
 	MUX_SERVER_EXITED_METHOD,
 	muxServerKey,
 } from "@oh-my-pi/pi-coding-agent/lsp/mux/protocol";
@@ -46,7 +48,7 @@ interface FakeState {
 	pid: number;
 	ppid: number;
 	initializeCount: number;
-	open: string[];
+	open: Record<string, string>;
 	closed: string[];
 	requestIds: Array<string | number>;
 	env: { mark: string | null; daemonDir: string | null };
@@ -186,7 +188,7 @@ describe("daemon lsp module", () => {
 			encodeMessageFrame({ jsonrpc: "2.0", id: 50, method: "fake/echo", params: { value: "first", hold: true } }),
 		);
 		const firstState = await first.state();
-		expect(firstState.open).toEqual([uri]);
+		expect(firstState.open).toEqual({ [uri]: "let a = 1;\n" });
 		first.close();
 
 		const second = await connect(client, server, { reservation: await acquireIdle(client, server) });
@@ -198,13 +200,14 @@ describe("daemon lsp module", () => {
 		await second.request("fake/drain", {});
 		const state = await second.state();
 
-		expect(state).toMatchObject({ pid: firstState.pid, initializeCount: 1, open: [], closed: [uri] });
+		expect(state).toMatchObject({ pid: firstState.pid, initializeCount: 1, closed: [uri] });
+		expect(state.open).toEqual({});
 		const answers = second.messages.filter(m => m.id === 50 && m.method === undefined);
 		expect(answers.map(m => m.result)).toEqual([{ value: "second" }]);
 		expect(new Set(state.requestIds).size).toBe(state.requestIds.length);
 	});
 
-	test("two concurrent sessions with the same server identity get two server processes", async () => {
+	test("concurrent non-TypeScript sessions with the same identity get separate server processes", async () => {
 		const client = await daemon();
 		const server = serverParams();
 		const firstReservation = await acquire(client, server);
@@ -219,9 +222,195 @@ describe("daemon lsp module", () => {
 		expect([a.initializeCount, b.initializeCount]).toEqual([1, 1]);
 	});
 
+	test("cold TypeScript reservations share one process and isolate same-URI edits across requests", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const [a, b] = await Promise.all([acquire(client, server), acquire(client, server)]);
+		const [first, second] = await Promise.all([
+			connect(client, server, { reservation: a }),
+			connect(client, server, { reservation: b }),
+		]);
+		const [firstInit, secondInit] = await Promise.all([first.initialize(), second.initialize()]);
+		const uri = "file:///shared.ts";
+		const document = { uri, languageId: "typescript", version: 1 };
+		first.notify("textDocument/didOpen", { textDocument: { ...document, text: "let a = 1;" } });
+		second.notify("textDocument/didOpen", { textDocument: { ...document, text: "let a = 2;" } });
+
+		// Both requests use id 2, but their replies must describe different buffers.
+		const [left, right] = await Promise.all([first.state(), second.state()]);
+		expect(firstInit.serverInfo.version).toBe(String(left.pid));
+		expect(secondInit).toEqual(firstInit);
+		expect(left.initializeCount).toBe(1);
+		expect(right).toMatchObject({ pid: left.pid, initializeCount: 1 });
+		expect(left.open).toEqual({ [uri]: "let a = 1;" });
+		expect(right.open).toEqual({ [uri]: "let a = 2;" });
+
+		first.notify("textDocument/didChange", {
+			textDocument: { uri, version: 2 },
+			contentChanges: [{ text: "let a = 3;" }],
+		});
+		expect((await first.state()).open).toEqual({ [uri]: "let a = 3;" });
+		expect((await second.state()).open).toEqual({ [uri]: "let a = 2;" });
+		expect((await first.state()).open).toEqual({ [uri]: "let a = 3;" });
+		first.notify("textDocument/didClose", { textDocument: { uri } });
+		expect((await first.state()).open).toEqual({});
+		expect((await second.state()).open).toEqual({ [uri]: "let a = 2;" });
+	});
+
+	test("a diagnostics wait allows matching reads and two overlapping refreshes can both finish", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const second = await connect(client, server);
+		await Promise.all([first.initialize(), second.initialize()]);
+		const uri = "file:///shared.ts";
+		const document = { uri, languageId: "typescript", version: 1, text: "original" };
+		first.notify("textDocument/didOpen", { textDocument: document });
+		first.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: true });
+		const { pid } = await first.state();
+		await first.request("fake/publish", { textDocument: { uri } });
+		second.notify("textDocument/didOpen", { textDocument: document });
+		second.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: true });
+		expect(await second.state()).toMatchObject({ pid, open: { [uri]: "original" }, closed: [] });
+		expect(second.messages.find(m => m.method === "textDocument/publishDiagnostics")?.params).toMatchObject({
+			diagnostics: [{ message: "original" }],
+		});
+
+		for (const [session, text] of [
+			[first, "left"],
+			[second, "right"],
+		] as const) {
+			session.notify("textDocument/didChange", {
+				textDocument: { uri, version: 2 },
+				contentChanges: [{ text }],
+			});
+		}
+		first.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: false });
+		second.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: false });
+		const [left, right] = await Promise.all([first.state(), second.state()]);
+		expect(left.open).toEqual({ [uri]: "left" });
+		expect(right.open).toEqual({ [uri]: "right" });
+	});
+
+	test("a late diagnostic from a different buffer at the same client version is discarded", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const second = await connect(client, server);
+		await Promise.all([first.initialize(), second.initialize()]);
+		const uri = "file:///overlap.ts";
+		const document = { uri, languageId: "typescript", version: 1 };
+		first.notify("textDocument/didOpen", { textDocument: { ...document, text: "stale" } });
+		await first.request("fake/publish", { textDocument: { uri }, hold: true });
+		second.notify("textDocument/didOpen", { textDocument: { ...document, text: "current" } });
+		second.notify("fake/release", {});
+		await second.request("fake/publish", { textDocument: { uri } });
+		const reports = second.messages.filter(m => m.method === "textDocument/publishDiagnostics");
+		expect(reports.map(m => m.params)).toEqual([{ uri, version: 1, diagnostics: [{ message: "current" }] }]);
+		expect(first.messages.some(m => m.method === "textDocument/publishDiagnostics")).toBe(false);
+	});
+
+	test("a view switch discards unversioned close reports but accepts the server's encoded file URI", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const second = await connect(client, server);
+		await Promise.all([first.initialize(), second.initialize()]);
+		const uri = "file:///project/main.ts";
+		const document = { uri, languageId: "typescript", version: 1 };
+		first.notify("textDocument/didOpen", { textDocument: { ...document, text: "first" } });
+		await first.state();
+		second.notify("textDocument/didOpen", { textDocument: { ...document, text: "second" } });
+		await second.request("fake/publish", { textDocument: { uri }, reportUri: "file:///project/%6Dain.ts" });
+		const reports = second.messages.filter(m => m.method === "textDocument/publishDiagnostics");
+		expect(reports.map(m => m.params)).toEqual([
+			{ uri: "file:///project/%6Dain.ts", diagnostics: [{ message: "second" }] },
+		]);
+	});
+
+	test("a shared TypeScript reload gets a new process without breaking the peer", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const peer = await connect(client, server);
+		await Promise.all([first.initialize(), peer.initialize()]);
+		const { pid } = await first.state();
+		first.notify(MUX_RESTART_METHOD, {});
+		await first.closed;
+		const fresh = await connect(client, server);
+		await fresh.initialize();
+		expect((await fresh.state()).pid).not.toBe(pid);
+		expect((await peer.state()).pid).toBe(pid);
+	});
+
+	test("a cancelled command cannot send its late workspace edit to another client", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const peer = await connect(client, server);
+		await Promise.all([first.initialize(), peer.initialize()]);
+		first.send(encodeMessageFrame({ jsonrpc: "2.0", id: 50, method: "workspace/executeCommand", params: {} }));
+		await first.state();
+		first.notify("$/cancelRequest", { id: 50 });
+		await peer.state();
+		expect(peer.messages.some(m => m.method === "workspace/applyEdit")).toBe(false);
+		expect(first.messages.some(m => m.method === "workspace/applyEdit")).toBe(false);
+	});
+
+	test("cancelling a hung request lets a peer query its conflicting view before the late answer", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const second = await connect(client, server);
+		await Promise.all([first.initialize(), second.initialize()]);
+		const uri = "file:///cancel.ts";
+		const document = { uri, languageId: "typescript", version: 1 };
+		first.notify("textDocument/didOpen", { textDocument: { ...document, text: "left" } });
+		first.send(encodeMessageFrame({ jsonrpc: "2.0", id: 50, method: "fake/echo", params: { hold: true } }));
+		const { pid } = await first.state();
+		second.notify("textDocument/didOpen", { textDocument: { ...document, text: "right" } });
+		const pending = second.state();
+		first.notify("$/cancelRequest", { id: 50 });
+		expect(await pending).toMatchObject({ pid, open: { [uri]: "right" } });
+		second.notify("fake/release", {});
+		await second.request("fake/drain", {});
+		expect((await first.state()).open).toEqual({ [uri]: "left" });
+		expect(first.messages.some(m => m.id === 50)).toBe(false);
+	});
+
+	test("a TypeScript session disconnecting mid-request frees the server and drops its late reply", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		await first.initialize();
+		const { pid } = await first.state();
+		const second = await connect(client, server);
+		await second.initialize();
+		expect(await second.state()).toMatchObject({ pid, initializeCount: 1 });
+
+		first.send(
+			encodeMessageFrame({ jsonrpc: "2.0", id: 50, method: "fake/echo", params: { value: "first", hold: true } }),
+		);
+		await first.state(); // The server has received the held request.
+		const pending = second.request("fake/echo", { value: "second" }, 50);
+		first.close();
+		expect(await pending).toEqual({ value: "second" });
+		second.notify("fake/release", {});
+		await second.request("fake/drain", {});
+		expect(second.messages.filter(m => m.id === 50).map(m => m.result)).toEqual([{ value: "second" }]);
+		const state = await second.state();
+		expect(state.pid).toBe(pid);
+		expect(new Set(state.requestIds).size).toBe(state.requestIds.length);
+	});
+
 	test.each<{ name: string; a: Partial<LspServerParams>; b: Partial<LspServerParams> }>([
 		{ name: "env overlay", a: { env: { FAKE_LS_FLAVOR: "a" } }, b: { env: { FAKE_LS_FLAVOR: "b" } } },
 		{ name: "initializationOptions", a: { initializationOptions: { a: 1 } }, b: { initializationOptions: { b: 1 } } },
+		{
+			name: "TypeScript settings",
+			a: { typescript: { settings: { format: true }, watchFiles: true } },
+			b: { typescript: { settings: { format: false }, watchFiles: true } },
+		},
 	])("a different $name never reuses an idle server started with another", async ({ a, b }) => {
 		const client = await daemon();
 		const first = await connect(client, serverParams(a));
@@ -310,6 +499,24 @@ describe("lsp client shared-server connector", () => {
 		// The connector keys the server exactly like this: no lspmux env, `{}` initialization options.
 		const server: LspServerParams = { command: missing, args: [], cwd, initializationOptions: {} };
 		expect((await acquireIdle(client, server)).key).toBe(muxServerKey(server));
+	});
+
+	test("a resolved TypeScript connector joins an already attached server with matching settings", async () => {
+		const client = await daemon();
+		const typescript = { settings: { format: true }, watchFiles: false, languageId: "typescript" };
+		const first = await connect(client, serverParams({ initializationOptions: {}, typescript }));
+		await first.initialize();
+		const { pid } = await first.state();
+		const config = {
+			...fixtureConfig,
+			...typescript,
+			command: "typescript-language-server",
+			resolvedCommand: process.execPath,
+		};
+		const lsp = await getOrCreateClient(config, cwd, 20_000);
+		const state = (await sendRequest(lsp, "fake/state", {}, undefined, 10_000)) as FakeState;
+		harness.track(state.pid);
+		expect(state).toMatchObject({ pid, initializeCount: 1 });
 	});
 
 	test.each([true, false])("a timed-out LSP startup (shared: %p) reaps its launcher and descendant", async shared => {

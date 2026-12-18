@@ -293,10 +293,8 @@ async function connectSharedLspTransport(opts: {
 			spawnEnv: workerEnvFromParent(opts.env),
 		};
 		const { config } = opts;
-		if (
-			matchesServerCommand(config, TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE) ||
-			(opts.args.includes("--lsp") && matchesServerCommand(config, TYPESCRIPT_NATIVE_BASENAME_RE))
-		) {
+		// Only typescript-language-server's close, reopen and report ordering has been measured.
+		if (matchesServerCommand(config, TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE)) {
 			params.typescript = {
 				settings: config.settings ?? {},
 				watchFiles: config.watchFiles !== false,
@@ -1537,7 +1535,6 @@ export function isRustAnalyzerClient(client: LspClient): boolean {
 }
 
 const TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE = /^typescript-language-server(?:\.cmd|\.exe)?$/i;
-const TYPESCRIPT_NATIVE_BASENAME_RE = /^(?:tsc|tsgo)(?:\.cmd|\.exe)?$/i;
 
 /** `typescript-language-server`'s error log line when its tsserver child exits. */
 const TSSERVER_EXIT_LOG = /^\[tsclient\] \[tsserver\] Exited(?:\. Code: | with error\. )/;

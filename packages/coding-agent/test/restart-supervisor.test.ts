@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { Process, ProcessStatus, PtySession } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "../src/session/session-manager";
+import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
 
 const answer = "Saved answer for the restart regression";
 const resumePrefix = ["omp-wrapper", "--"];
@@ -77,6 +78,7 @@ test("two terminal restarts reopen the journal, keep the --resume-prefix launch 
 					OSC7577_TOKEN: "supervised-restart-token-0123",
 					// The CI runner sets this to 1, which makes omp treat its terminal as headless and report nothing.
 					PI_TEST_RUNTIME: "",
+					OMP_HIBERNATE_MS: "",
 				},
 				cols: 100,
 				rows: 40,
@@ -133,3 +135,116 @@ test("two terminal restarts reopen the journal, keep the --resume-prefix launch 
 		await done;
 	}
 }, 25_000);
+
+test.skipIf(process.platform !== "win32")(
+	"the supervisor of an untrusted project is untrusted itself, as are the workers it starts",
+	async () => {
+		using dir = TempDir.createSync("omp-untrusted-supervisor-");
+		const report = dir.join("report.json");
+		// Records the supervisor's environment instead of starting the runtime.
+		await Bun.write(
+			dir.join("preload.ts"),
+			`import * as fs from "node:fs";
+			Bun.spawn = () => {
+				fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify(process.env.OMP_UNTRUSTED_PROJECT ?? null));
+				process.exit(0);
+			};`,
+		);
+		for (const [flags, expected] of [
+			[["--untrusted-project"], "1"],
+			[[], null],
+		] as const) {
+			await new PtySession().startArgv(
+				{
+					application: process.execPath,
+					args: ["--preload", dir.join("preload.ts"), path.join(import.meta.dir, "../src/cli.ts"), ...flags],
+					cwd: dir.path(),
+					env: { TERM: "xterm-256color", PI_CODING_AGENT_DIR: dir.join("agent"), OMP_HIBERNATE_MS: "600000" },
+					cols: 80,
+					rows: 24,
+					timeoutMs: 15_000,
+				},
+				() => {},
+			);
+			expect(await Bun.file(report).json()).toBe(expected);
+			await Bun.file(report).delete();
+		}
+	},
+	35_000,
+);
+
+test.skipIf(process.platform !== "win32")(
+	"typing into a parked terminal restores the same journal and preserves the draft",
+	async () => {
+		using dir = TempDir.createSync("omp-idle-");
+		await using daemon = await IsolatedDaemon.running();
+		const cwd = dir.path();
+		const file = await createJournal(cwd);
+		const pty = new PtySession();
+		let output = "";
+		let closed = false;
+		const done = pty
+			.startArgv(
+				{
+					application: process.execPath,
+					args: [
+						path.join(import.meta.dir, "../src/cli.ts"),
+						"--offline",
+						"--no-tools",
+						"--no-extensions",
+						"--no-context-files",
+						`--resume=${file}`,
+					],
+					cwd,
+					env: {
+						TERM: "xterm-256color",
+						PI_CODING_AGENT_DIR: path.join(cwd, "agent"),
+						OMP_DAEMON_DIR: daemon.dir,
+						OMP_HIBERNATE_MS: "1000",
+						OMP_SKIP_SETUP: "1",
+					},
+					cols: 110,
+					rows: 40,
+					timeoutMs: 20_000,
+				},
+				(error, chunk) => {
+					output += error ? String(error) : chunk;
+				},
+			)
+			.finally(() => {
+				closed = true;
+			});
+		const visible = (text: string) =>
+			waitFor(() => {
+				if (closed) throw new Error(`Terminal exited before ${text}: ${output.slice(-1200)}`);
+				return output.includes(text);
+			}, text);
+		try {
+			await visible(answer);
+			const launcher = Process.fromPid(pty.pid() ?? 0);
+			const first = launcher?.children().find(child => child.status() === ProcessStatus.Running);
+			await visible("Type to resume");
+			expect(first?.status()).toBe(ProcessStatus.Exited);
+			output = "";
+			pty.write("draft-at-wake");
+			await visible(answer);
+			await visible("draft-at-wake");
+			const second = launcher?.children().find(child => child.status() === ProcessStatus.Running);
+			// The idle clock runs in the separate supervisor, outside bun:test's fake timers.
+			await Bun.sleep(1300);
+			expect(output).not.toContain("Type to resume");
+			expect(second?.status()).toBe(ProcessStatus.Running);
+			pty.write("\x15");
+			await visible("Type to resume");
+			expect(second?.status()).toBe(ProcessStatus.Exited);
+			pty.write("\x04");
+			expect(await done).toMatchObject({ exitCode: 0, timedOut: false });
+			expect(output.match(/Restoring OMP/g)).toHaveLength(1);
+			expect(output.match(/Type to resume/g)).toHaveLength(1);
+		} finally {
+			if (!closed) pty.kill();
+			await done;
+		}
+	},
+	25_000,
+);

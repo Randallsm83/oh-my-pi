@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { errorMessage, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { isJournalOffer } from "../../session/lease-handoff";
 import { LeaseReservations } from "../../session/lease-recovery";
 import {
 	type MoveControl,
@@ -20,6 +21,7 @@ interface Lease {
 	profile: string;
 	refs: number;
 	session?: SessionOwnerInfo;
+	offer?: { token: string; publish: string; leaf: string | null };
 }
 
 interface Participant {
@@ -130,6 +132,7 @@ export class SessionLeasesModule implements DaemonModule {
 			return "the successor cannot recover session leases";
 		for (const lease of this.#claims.values()) {
 			const listener = this.#listeners.get(lease.owner);
+			if (lease.offer) return "a journal handoff is in progress";
 			if (!listener?.recovery) return "a session writer does not support recovery";
 			if (!listener.tunnel) return "a session writer is reconnecting";
 			if (lease.refs !== 1) return "a session lease has multiple references";
@@ -236,6 +239,55 @@ export class SessionLeasesModule implements DaemonModule {
 			settle(raw.error);
 			return;
 		}
+		if (method === "offerJournal" || method === "takeJournal" || method === "cancelJournal") {
+			if (!isJournalOffer(raw) || !this.#recovery) throw new Error("Invalid journal handoff");
+			const key = `session:${raw.id}`;
+			const publish = `publish:${raw.publish}`;
+			const lease = this.#claims.get(key);
+			const writer = this.#claims.get(publish);
+			if (
+				!lease ||
+				!writer ||
+				lease.owner !== writer.owner ||
+				lease.profile !== raw.profile ||
+				writer.profile !== raw.profile ||
+				lease.refs !== 1 ||
+				writer.refs !== 1 ||
+				!sameOwnerInfo(lease.session, raw)
+			) {
+				throw new Error("Journal handoff requires the exact session and publish leases");
+			}
+			const source = this.#listeners.get(lease.owner);
+			if (!source?.recovery) throw new Error("Journal owner has no recovery reservation");
+			if (method === "cancelJournal") {
+				if (owner !== lease.owner || (lease.offer && lease.offer.token !== raw.token))
+					throw new Error("Journal ownership changed during cancellation");
+				lease.offer = undefined;
+				return true;
+			}
+			if (this.#moves.size) throw new Error("Cannot transfer a journal during a project move");
+			if (method === "offerJournal") {
+				if (owner !== lease.owner || lease.offer) throw new Error("Journal is not available to transfer");
+				lease.offer = { token: raw.token, publish, leaf: raw.leaf };
+				return true;
+			}
+			const recipient = this.#listeners.get(owner);
+			if (
+				!recipient?.recovery ||
+				owner === lease.owner ||
+				lease.offer?.token !== raw.token ||
+				lease.offer.publish !== publish ||
+				lease.offer.leaf !== raw.leaf
+			) {
+				throw new Error("Invalid or expired journal handoff");
+			}
+			// Keep both claims in the table throughout. Old-connection release/disconnect is now inert.
+			this.#recovery.transfer(key, publish, raw.profile, source.recovery, recipient.recovery);
+			lease.owner = owner;
+			writer.owner = owner;
+			lease.offer = undefined;
+			return true;
+		}
 		if (
 			method === "beginMove" ||
 			method === "claim" ||
@@ -258,6 +310,7 @@ export class SessionLeasesModule implements DaemonModule {
 			if (method === "beginMove") {
 				if (this.#recovery?.waiting) throw new Error("Cannot move a project while writers recover");
 				for (const lease of this.#claims.values()) {
+					if (lease.offer) throw new Error("Cannot move a project during a journal handoff");
 					const listener = this.#listeners.get(lease.owner);
 					if (listener?.recovery && !listener.tunnel)
 						throw new Error("Cannot move a project while writers recover");
@@ -299,6 +352,7 @@ export class SessionLeasesModule implements DaemonModule {
 			}
 			if (method === "updateOwner") {
 				if (!raw.session || !reentrant) throw new Error("No such session owner on this connection and profile");
+				if (lease.offer) throw new Error("Cannot update the journal owner during handoff");
 				if (this.#fences.size) throw new Error("Cannot update session owner information during a project move");
 				lease.session = raw.session;
 				return;

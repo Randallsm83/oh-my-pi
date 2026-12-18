@@ -87,6 +87,21 @@ export class LeaseReservations {
 		fs.writeFileSync(path.join(this.#dir, name), "", { flag: "wx", mode: 0o600 });
 	}
 
+	/** Neither key is ever absent, even if the daemon dies between the two renames. */
+	transfer(key: string, publish: string, profile: string, from: string, to: string): void {
+		if (from === to || !ownerAlive(this.#dir, to)) throw new Error("Invalid journal recovery owner");
+		const suffix = digest(profile);
+		const journal = path.join(this.#dir, `${digest(key)}.${suffix}.`);
+		const writer = path.join(this.#dir, `${digest(publish)}.${suffix}.`);
+		fs.renameSync(journal + from, journal + to);
+		try {
+			fs.renameSync(writer + from, writer + to);
+		} catch (error) {
+			fs.renameSync(journal + to, journal + from);
+			throw error;
+		}
+	}
+
 	release(key: string, profile: string, owner: string): void {
 		const hash = digest(key);
 		this.#remove(hash, `${hash}.${digest(profile)}.${owner}`);

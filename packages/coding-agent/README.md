@@ -15,6 +15,16 @@ Package-specific references:
 - [MCP server/tool authoring](../../docs/mcp-server-tool-authoring.md)
 - [DEVELOPMENT](./DEVELOPMENT.md)
 
+## Idle hibernation on Windows
+
+Hibernation is off by default. Set `OMP_HIBERNATE_MS` for an interactive launch (for example, `OMP_HIBERNATE_MS=600000 omp` in zsh for ten minutes). The timeout must be an integer from 1000 through 2147483647 milliseconds. Noninteractive and `--no-session` launches do not hibernate.
+
+When the terminal shows **Parked**, the interactive process has exited. Type to resume the same journal, or press Ctrl+D to close the tab's session. Incoming peer messages and compatible extension wake sources can also resume it. The supervisor keeps the journal reserved and the session's Python and JavaScript eval workers alive. Closing the supervisor or restarting OMP ends those workers; their variables are not saved to disk.
+
+Drafts, active work, open browser or computer sessions, unknown extensions and uncertain journal ownership keep the session awake. So does a cached persistent shell, even after its command finishes: its variables and functions live in the interactive process. A changed or missing journal is never replaced with a new conversation. If a retained worker dies or Python permissions change, reset that eval kernel explicitly before using it again.
+
+A tab with no saved conversation, or with a debug session open, also stays awake. MCP servers are disconnected when a tab parks and reconnect on wake, so anything a server kept in memory starts over. While any tab is parked, `/move` in other tabs is refused and a daemon upgrade waits until that tab wakes or closes. If the daemon stops while a tab is parked, that tab cannot wake: close it with Ctrl+D and reopen the session with `--resume`. Close parked tabs before replacing the `omp` binary; a wake would run the new build against workers started by the old one.
+
 ## Bash visualization
 
 Embedded-shell calls default to Python-like **Pseudo**; switch to **Raw** for the original command. Syntax appears incrementally as the shell compiles it. Active commands retain their colors while inactive code fades; only failures get `×`. Values appear beside each variable's latest observed setter.

@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { $env, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
 import { evalEnvPassthrough } from "../settings";
+import { TERMINAL_OWNER_ENV } from "../../tools/browser/terminal-owner";
 import { systemPythonCandidates } from "./venv";
 
 const DEFAULT_ENV_ALLOWLIST = new Set([
@@ -193,7 +194,9 @@ export function settingsPythonEnv(settings: Settings): Record<string, string | u
  */
 export function envPassthroughKey(settings: Settings): string {
 	const env = settingsPythonEnv(settings);
+	// Every interactive runtime claims the terminal with its own pid; a restored one keeps the same grants.
 	const entries = Object.keys(env)
+		.filter(key => normalizeEnvKey(key) !== TERMINAL_OWNER_ENV)
 		.sort()
 		.map(key => `${key}=${env[key] ?? ""}`);
 	return Bun.hash(entries.join("\0")).toString(36);

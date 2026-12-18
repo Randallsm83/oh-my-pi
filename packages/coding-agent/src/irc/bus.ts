@@ -14,7 +14,7 @@ import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
-import { agentMesh } from "./mesh";
+import { agentMesh, meshPid } from "./mesh";
 import { parsePeerAddress } from "./mesh-protocol";
 
 interface IrcWaiter {
@@ -129,6 +129,17 @@ export type IrcReceiver = (message: IrcMessage) => void | Promise<void>;
 
 export class IrcBus implements IrcBusApi {
 	static #global: IrcBusApi | undefined;
+	#sending = 0;
+
+	/** Pending local hand-offs and receiver callbacks cannot migrate to another process. */
+	static hibernationBlocker(): string | undefined {
+		const bus = IrcBus.#global;
+		if (!bus) return;
+		if (!(bus instanceof IrcBus)) return "External IRC bus";
+		if (bus.#mailboxes.size) return "Unread agent mail";
+		if (bus.#sending || bus.#waiters.size) return "Agent message in flight";
+		if (bus.#receivers.size) return "Live external agent receiver";
+	}
 
 	/** The installed bus; lazily a local {@link IrcBus} unless a worker installed a proxy. */
 	static global(): IrcBusApi {
@@ -205,7 +216,13 @@ export class IrcBus implements IrcBusApi {
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
+		this.#sending++;
+		let receipt: IrcDeliveryReceipt;
+		try {
+			receipt = await this.#deliver(message, { localOnly });
+		} finally {
+			this.#sending--;
+		}
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -319,7 +336,7 @@ export class IrcBus implements IrcBusApi {
 		const ref = this.#registry.get(message.to);
 		const mesh = ref || options.localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
-		if (mesh && peer && peer.pid !== process.pid) {
+		if (mesh && peer && peer.pid !== meshPid()) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
 			return mesh.send(peer, message.from, message.body, message.progress);

@@ -9,21 +9,20 @@
  */
 import type { IrcDeliveryReceipt } from "./irc-types";
 import { isRecord, logger, toError } from "@oh-my-pi/pi-utils";
-import type { AgentSession } from "../session/agent-session";
 import { canonicalProjectDir, daemonClient } from "../daemon/client";
 import { type DaemonClient, type DaemonTunnel, GLOBAL_SCOPE } from "../daemon/protocol";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { IrcBus } from "./bus";
+import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import {
 	AGENT_MESH_KIND,
 	AGENT_MESH_ROOM_KEY,
 	AGENT_MESH_VERSION,
+	type DeliverMeshMessage,
 	formatPeerAddress,
 	lineReader,
 	type MeshDown,
 	type MeshPeer,
-	type MeshSubagent,
+	type MeshState,
+	type MeshUpdate,
 	type MeshUp,
 	type PeerAddress,
 } from "./mesh-protocol";
@@ -75,35 +74,29 @@ export class WakeBudget {
 const RECEIPT_TIMEOUT_MS = 40_000;
 const REJOIN_DELAY_MS = 1_000;
 
-/** The mesh link of this process. */
-export class AgentMesh {
-	readonly #projectDir: string;
-	/** Canonical {@link #projectDir}, resolved on the first join. */
+/** The synchronous view used by agent://, mentions and wait, in either process. */
+export class MeshRoster {
+	#pid: number;
 	#project: string | undefined;
-	readonly #session: AgentSession;
-	readonly #unsubscribeSession: (() => void)[];
-	readonly #lifetime = new AbortController();
-	#unsubscribeReconnect?: () => void;
-	#unsubscribeRegistry?: () => void;
-	#client: DaemonClient | undefined;
-	#tunnel: DaemonTunnel | undefined;
-	#lease: string | undefined;
-	#joining: Promise<void> | undefined;
-	#peers = new Map<number, MeshPeer>();
-	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
-	readonly #wakes = new WakeBudget();
-	#publishQueued = false;
+	readonly #peers = new Map<number, MeshPeer>();
 
-	constructor(projectDir: string, session: AgentSession) {
-		this.#projectDir = projectDir;
-		this.#session = session;
-		// A rename, a switch to another session or a `/move` changes what peers see of this instance.
-		this.#unsubscribeSession = [
-			session.sessionManager.onSessionNameChanged(() => this.#schedulePublish()),
-			session.sessionManager.onLocationChanged(() => this.#schedulePublish()),
-			session.registerSessionChangeCallback(() => this.#schedulePublish()),
-		];
-		this.#rejoin();
+	constructor(pid: number) {
+		this.#pid = pid;
+	}
+
+	get pid(): number {
+		return this.#pid;
+	}
+
+	updateRoster(pid: number, project: string | undefined, update: MeshUpdate): void {
+		this.#pid = pid;
+		this.#project = project;
+		if (update.t === "roster") {
+			this.#peers.clear();
+			for (const peer of update.peers) if (peer.pid !== pid) this.#peers.set(peer.pid, peer);
+		} else if (update.peer.pid !== pid) {
+			this.#peers.set(update.peer.pid, update.peer);
+		}
 	}
 
 	/** Canonical project directory this instance advertises; undefined until it first joins. */
@@ -113,14 +106,13 @@ export class AgentMesh {
 
 	/** Live instances in this project, or in every project with `allProjects`; this one excluded. */
 	peers(options?: { allProjects?: boolean }): MeshPeer[] {
-		return [...this.#peers.values()].filter(
-			peer => peer.pid !== process.pid && (options?.allProjects || peer.project === this.#project),
-		);
+		const peers = [...this.#peers.values()];
+		return options?.allProjects ? peers : peers.filter(peer => peer.project === this.#project);
 	}
 
 	/** A live instance by pid, whatever its project. */
 	peer(pid: number): MeshPeer | undefined {
-		return pid === process.pid ? undefined : this.#peers.get(pid);
+		return this.#peers.get(pid);
 	}
 
 	/**
@@ -133,14 +125,47 @@ export class AgentMesh {
 		if (!title) return undefined;
 		return address.id ? `${title}/${address.id}` : title;
 	}
+}
+
+/** One daemon membership, owned by the interactive process or by its restart supervisor. */
+export class AgentMesh extends MeshRoster {
+	#state: MeshState;
+	readonly #receive: DeliverMeshMessage;
+	readonly #rosterChanged?: (update: MeshUpdate) => void;
+	readonly #lifetime = new AbortController();
+	#unsubscribeReconnect?: () => void;
+	#client: DaemonClient | undefined;
+	#tunnel: DaemonTunnel | undefined;
+	#lease: string | undefined;
+	#joining: Promise<void> | undefined;
+	#retry?: NodeJS.Timeout;
+	readonly #pending = new Map<string, { resolve: (receipt: IrcDeliveryReceipt) => void; timer: NodeJS.Timeout }>();
+	readonly #wakes = new WakeBudget();
+
+	constructor(state: MeshState, receive: DeliverMeshMessage, rosterChanged?: (update: MeshUpdate) => void) {
+		super(process.pid);
+		this.#state = state;
+		this.#receive = receive;
+		this.#rosterChanged = rosterChanged;
+		this.#rejoin();
+	}
+
+	get connected(): boolean {
+		return this.#tunnel !== undefined;
+	}
+
+	get awaitingReceipt(): boolean {
+		return this.#pending.size > 0;
+	}
 
 	/** Deliver `body` from local agent `from` to a remote agent; resolves with the recipient's receipt. */
 	send(to: PeerAddress, from: string, body: string, progress?: boolean): Promise<IrcDeliveryReceipt> {
 		const address = formatPeerAddress(to);
+		const recipient = to.id ?? MAIN_AGENT_ID;
 		const tunnel = this.#tunnel;
 		if (!tunnel)
 			return Promise.resolve({ to: address, outcome: "failed", error: "Not connected to the agent mesh." });
-		if (!this.#peers.has(to.pid)) {
+		if (!this.peer(to.pid)) {
 			return Promise.resolve({
 				to: address,
 				outcome: "failed",
@@ -156,14 +181,20 @@ export class AgentMesh {
 		}, RECEIPT_TIMEOUT_MS);
 		timer.unref();
 		this.#pending.set(id, {
-			resolve: receipt => resolve({ ...receipt, to: address }),
+			resolve: receipt => {
+				if (receipt.outcome !== "failed" && receipt.to !== recipient) {
+					resolve({ to: address, outcome: "failed", error: "Unexpected mesh receipt recipient." });
+				} else {
+					resolve({ ...receipt, to: address });
+				}
+			},
 			timer,
 		});
 		this.#emit({
 			t: "send",
 			id,
 			toPid: to.pid,
-			to: to.id ?? MAIN_AGENT_ID,
+			to: recipient,
 			from,
 			body,
 			...(progress ? { progress } : {}),
@@ -179,16 +210,15 @@ export class AgentMesh {
 	/** Leave the room and dispose subscriptions and pending deliveries. */
 	stop(): void {
 		this.#lifetime.abort();
-		for (const unsubscribe of this.#unsubscribeSession) unsubscribe();
+		clearTimeout(this.#retry);
 		this.#unsubscribeReconnect?.();
-		this.#unsubscribeRegistry?.();
 		this.#tunnel?.close();
 		this.#clearConnection();
 	}
 
 	#clearConnection(): void {
 		this.#tunnel = undefined;
-		this.#peers.clear();
+		this.#update({ t: "roster", peers: [] });
 		const lease = this.#lease;
 		this.#lease = undefined;
 		if (lease) void this.#client?.release(lease).catch(() => {});
@@ -204,15 +234,23 @@ export class AgentMesh {
 		this.#joining = this.#connect()
 			.catch(error => {
 				logger.debug("agent mesh unavailable", { error: toError(error).message });
+				// A parked tab has no session process left to rebind after a failed daemon handover.
+				if (this.#rosterChanged && !this.#lifetime.signal.aborted) this.#scheduleRejoin();
 			})
 			.finally(() => {
 				this.#joining = undefined;
 			});
 	}
 
+	#scheduleRejoin(): void {
+		clearTimeout(this.#retry);
+		this.#retry = setTimeout(() => this.#rejoin(), REJOIN_DELAY_MS).unref();
+	}
+
 	async #connect(): Promise<void> {
 		const signal = this.#lifetime.signal;
-		this.#project ??= await canonicalProjectDir(this.#projectDir);
+		const project = this.project ?? (await canonicalProjectDir(this.#state.project));
+		this.updateRoster(this.pid, project, { t: "roster", peers: [] });
 		if (signal.aborted) return;
 		const client = await daemonClient();
 		if (signal.aborted || client.welcome.caps[AGENT_MESH_KIND] !== AGENT_MESH_VERSION) return;
@@ -223,9 +261,6 @@ export class AgentMesh {
 				this.#tunnel?.close();
 				this.#clearConnection();
 				this.#rejoin();
-			});
-			this.#unsubscribeRegistry = AgentRegistry.global().onChange(event => {
-				if (event.type !== "metadata_changed" && event.ref.kind !== "advisor") this.#schedulePublish();
 			});
 		}
 		const opened = await client.open({
@@ -253,56 +288,28 @@ export class AgentMesh {
 		this.#tunnel = tunnel;
 		tunnel.start(
 			lineReader(message => {
+				// Peers of other builds share this room: tolerate what a newer protocol adds.
 				if (this.#tunnel === tunnel && isRecord(message)) this.#onMessage(message as unknown as MeshDown);
 			}),
 			() => {
 				if (this.#tunnel !== tunnel) return;
 				this.#clearConnection();
-				if (!signal.aborted) setTimeout(() => this.#rejoin(), REJOIN_DELAY_MS).unref();
+				if (!signal.aborted) this.#scheduleRejoin();
 			},
 		);
-		this.#publishState();
+		this.publish(this.#state);
 	}
 
-	/** Publish state once per microtask, however many changes land in it. */
-	#schedulePublish(): void {
-		if (this.#publishQueued) return;
-		this.#publishQueued = true;
-		queueMicrotask(() => {
-			this.#publishQueued = false;
-			this.#publishState();
-		});
-	}
-
-	#publishState(): void {
-		const project = this.#project;
-		if (!this.#tunnel || project === undefined) return;
-		const registry = AgentRegistry.global();
-		const main = registry.get(MAIN_AGENT_ID);
-		const sessionManager = this.#session.sessionManager;
-		// The live session, not the registry ref: `/resume`, `/new` and `/move` repoint it without re-registering.
-		const sessionFile = sessionManager.getSessionFile() ?? null;
-		const agents: MeshSubagent[] = [];
-		if (sessionFile) {
-			for (const ref of registry.list()) {
-				if (ref.kind === "sub" && ref.sessionFile && sessionFileBelongsToRoot(ref.sessionFile, sessionFile)) {
-					agents.push({ id: ref.id, status: ref.status, sessionFile: ref.sessionFile });
-				}
-			}
+	publish(state: MeshState): void {
+		this.#state = state;
+		if (this.#tunnel && this.project !== undefined) {
+			this.#emit({ t: "state", state: { ...state, project: this.project } });
 		}
-		this.#emit({
-			t: "state",
-			state: {
-				project,
-				sessionFile,
-				sessionId: sessionManager.getSessionId(),
-				cwd: sessionManager.getCwd(),
-				status: main?.status ?? "unknown",
-				lastActivity: main?.lastActivity,
-				agents,
-				title: sessionManager.getSessionName(),
-			},
-		});
+	}
+
+	#update(update: MeshUpdate): void {
+		this.updateRoster(this.pid, this.project, update);
+		if (!this.#lifetime.signal.aborted) this.#rosterChanged?.(update);
 	}
 
 	#emit(message: MeshUp): void {
@@ -312,10 +319,8 @@ export class AgentMesh {
 	#onMessage(message: MeshDown): void {
 		switch (message.t) {
 			case "roster":
-				this.#peers = new Map(message.peers.map(peer => [peer.pid, peer]));
-				return;
 			case "peer":
-				this.#peers.set(message.peer.pid, message.peer);
+				this.#update(message);
 				return;
 			case "receipt": {
 				const pending = this.#pending.get(message.id);
@@ -332,6 +337,7 @@ export class AgentMesh {
 	}
 
 	async #deliver(message: Extract<MeshDown, { t: "deliver" }>): Promise<void> {
+		const tunnel = this.#tunnel;
 		let receipt: IrcDeliveryReceipt;
 		if (!message.progress && !this.#wakes.spend(message.fromPid)) {
 			receipt = {
@@ -346,18 +352,17 @@ export class AgentMesh {
 			};
 			const fromLabel = this.label(sender);
 			try {
-				receipt = await IrcBus.global().send({
+				receipt = await this.#receive({
 					from: formatPeerAddress(sender),
 					...(fromLabel ? { fromLabel } : {}),
 					to: message.to,
 					body: message.body,
-					localOnly: true,
 					...(message.progress ? { progress: true } : {}),
 				});
 			} catch (error) {
 				receipt = { to: message.to, outcome: "failed", error: toError(error).message };
 			}
 		}
-		this.#emit({ t: "receipt", id: message.id, receipt });
+		if (this.#tunnel === tunnel) this.#emit({ t: "receipt", id: message.id, receipt });
 	}
 }

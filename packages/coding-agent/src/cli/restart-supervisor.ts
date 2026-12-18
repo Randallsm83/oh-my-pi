@@ -5,6 +5,8 @@ import { OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
 // The child is started from the physical binary, but /restart must still follow
 // a launcher path that has since been repointed to a new build.
 const SUPERVISED_ARG = "__omp_supervised";
+export const HIBERNATE_ARG = "__omp_idle_supervised";
+export let idleSupervised = false;
 let launcherArgv0: string | undefined;
 
 /**
@@ -14,13 +16,13 @@ let launcherArgv0: string | undefined;
  */
 const IPC_CHANNEL_ENV = ["NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"] as const;
 
-interface Launch {
+export interface Launch {
 	cmd: string[];
 	cwd?: string;
 	env: NodeJS.ProcessEnv;
 }
 
-interface Restart extends Launch {
+export interface Restart extends Launch {
 	type: "restart";
 }
 
@@ -30,7 +32,9 @@ interface Restart extends Launch {
  */
 export function attachRestartSupervisor(): boolean {
 	const index = process.argv.length - 2;
-	if (!process.connected || index < 2 || process.argv[index] !== SUPERVISED_ARG) return false;
+	if (!process.connected || index < 2) return false;
+	idleSupervised = process.argv[index] === HIBERNATE_ARG;
+	if (!idleSupervised && process.argv[index] !== SUPERVISED_ARG) return false;
 	const launcher = process.argv[index + 1];
 	process.argv.length = index;
 	launcherArgv0 = launcher;
@@ -38,7 +42,8 @@ export function attachRestartSupervisor(): boolean {
 		const postmortem: typeof Postmortem = require("@oh-my-pi/pi-utils/postmortem.js");
 		void postmortem.quit(1);
 	});
-	process.channel?.unref();
+	// The idle runtime reads its console through this channel; nothing else keeps its loop alive.
+	if (!idleSupervised) process.channel?.unref();
 	unsetEnv(IPC_CHANNEL_ENV);
 	return true;
 }
@@ -61,12 +66,22 @@ export function requestSupervisedRestart(cmd: string[], resumeToken: string | un
 }
 
 /** Own the terminal command's lifetime without loading the interactive runtime. */
-export async function superviseRestarts(cmd: string[], resumeToken: string | undefined): Promise<number> {
+export async function superviseRestarts(
+	cmd: string[],
+	resumeToken: string | undefined,
+	run?: (launch: Launch, launcher: string) => Promise<{ status: number; replacement?: Restart }>,
+): Promise<number> {
 	const launcher = process.argv0;
 	const env = { ...process.env };
 	if (resumeToken) env[OSC_7577_TOKEN_ENV] = resumeToken;
 	let launch: Launch = { cmd, env };
 	for (;;) {
+		if (run) {
+			const { status, replacement } = await run(launch, launcher);
+			if (status !== 0 || !replacement) return status;
+			launch = replacement;
+			continue;
+		}
 		let replacement: Restart | undefined;
 		const closed = Promise.withResolvers<void>();
 		const child = Bun.spawn([...launch.cmd, SUPERVISED_ARG, launcher], {

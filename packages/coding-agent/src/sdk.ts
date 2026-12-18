@@ -189,6 +189,9 @@ import {
 	withExplicitSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
+import { restoreJsState } from "./hibernate/js-client";
+import { wakeCheckpoint } from "./hibernate/link";
+import { restorePythonState } from "./hibernate/python-client";
 import type { HindsightSessionStateApi } from "./hindsight/state";
 import { LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
@@ -1688,6 +1691,8 @@ function createFileCustomToolsExtension(loaded: readonly LoadedCustomTool[]): Ex
 function createCustomToolsExtension(tools: CustomTool[], sourcePaths?: ReadonlyMap<string, string>): ExtensionFactory {
 	const uniqueTools = deduplicateMCPToolsByName(tools);
 	return api => {
+		// Only the discovered MCP adapters are reconstructed here. File tools own arbitrary module state.
+		if (!sourcePaths && uniqueTools.every(tool => !tool.onSession)) api.registerHibernation?.();
 		for (const tool of uniqueTools) {
 			api.registerTool(customToolToDefinition(tool, sourcePaths?.get(tool.name)));
 		}
@@ -6315,6 +6320,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			(cfgAdvisorEnabled.get(settings) || modelGrantAdvertisementNeedsCatalog(settings))
 		) {
 			await hydrateFullStartupModelCaches();
+		}
+		// AgentSession's initial model context must describe the live kernels, not a cold restore.
+		if (tuiTranscript && wakeCheckpoint()) {
+			restoreJsState(toolSession);
+			restorePythonState(toolSession);
 		}
 		// Advisor spend recorded before this resume is restored off the critical
 		// path below (issue #9553): a large advisor transcript would otherwise

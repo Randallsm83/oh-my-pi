@@ -16,6 +16,10 @@ export function registerComputerController(ownerId: string | undefined, controll
 	};
 }
 
+export function hasComputerSessions(): boolean {
+	return ownedSupervisors.size > 0;
+}
+
 /** Revoke task control; a completed turn may leave its already-presented annotation visible. */
 export async function revokeComputerControlForOwner(
 	ownerId: string | undefined,

@@ -26,20 +26,46 @@ jobs:
          - uses: ./.github/actions/bun-install
          - name: Lint, format and type-check TypeScript
            run: bun run ci:check:full
-         - name: Collect fork tests and build or install the Linux addon
+         - name: Collect fork tests and pick the Linux addon source
+           id: addon
            shell: bash
            run: |
               version=$(node -p "require('./packages/natives/package.json').version")
+              echo "version=$version" >> "$GITHUB_OUTPUT"
               git fetch --no-tags --depth=1 https://github.com/can1357/oh-my-pi.git "refs/tags/v$version"
               git diff --name-only -z --diff-filter=d FETCH_HEAD HEAD -- 'packages/*/test/*.test.ts' 'packages/*/test/*.test.tsx' > "$RUNNER_TEMP/fork-tests"
-              addon=packages/natives/native/pi_natives.linux-x64.node
-              if git diff --exit-code --stat FETCH_HEAD HEAD -- crates .cargo Cargo.toml Cargo.lock rust-toolchain.toml \
-                packages/natives scripts/{bazel-natives,host-detect,stamp-native-version}.ts; then
-                archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP" "@oh-my-pi/pi-natives-linux-x64@$version")
-                tar -xzf "$RUNNER_TEMP/$archive" -C packages/natives/native --strip-components=1 package/pi_natives.linux-x64.node
+              inputs=(crates .cargo Cargo.toml Cargo.lock rust-toolchain.toml packages/natives scripts/{bazel-natives,host-detect,stamp-native-version}.ts)
+              if git diff --exit-code --stat FETCH_HEAD HEAD -- "${inputs[@]}"; then
+                echo "source=npm" >> "$GITHUB_OUTPUT"
               else
                 status=$?
                 (( status == 1 )) || exit "$status"
+                # The addon depends only on these tracked files and the build command below: bump v1 when that command changes.
+                digest=$(git ls-tree -r HEAD -- "${inputs[@]}" | sha256sum | cut -d' ' -f1)
+                echo "source=build" >> "$GITHUB_OUTPUT"
+                echo "key=fork-ci-addon-linux-x64-ubuntu-24.04-v1-$digest" >> "$GITHUB_OUTPUT"
+              fi
+         - name: Restore the Linux addon built from these native inputs
+           id: addon-cache
+           if: steps.addon.outputs.source == 'build'
+           uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: packages/natives/native/pi_natives.linux-x64.node
+              key: ${{ steps.addon.outputs.key }}
+         - name: Install, reuse or build the Linux addon
+           shell: bash
+           env:
+              SOURCE: ${{ steps.addon.outputs.source }}
+              VERSION: ${{ steps.addon.outputs.version }}
+              CACHED: ${{ steps.addon-cache.outputs.cache-hit }}
+           run: |
+              addon=packages/natives/native/pi_natives.linux-x64.node
+              if [[ $SOURCE == npm ]]; then
+                archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP" "@oh-my-pi/pi-natives-linux-x64@$VERSION")
+                tar -xzf "$RUNNER_TEMP/$archive" -C packages/natives/native --strip-components=1 package/pi_natives.linux-x64.node
+              elif [[ $CACHED == true ]]; then
+                echo "Reusing the Linux addon cached for these native inputs"
+              else
                 sudo apt-get update -qq
                 sudo apt-get install -y --no-install-recommends \
                   pkg-config libssl-dev clang libclang-dev cmake make ninja-build zsh
@@ -48,6 +74,13 @@ jobs:
                 OMP_NATIVE_BUILD_BACKEND=cargo OMP_NATIVE_CARGO_PROFILE=ci bun run build:native
               fi
               test -s "$addon"
+         # Saved straight after the build, so a later test failure still keeps the addon.
+         - name: Save the Linux addon for later runs
+           if: steps.addon.outputs.source == 'build' && steps.addon-cache.outputs.cache-hit != 'true'
+           uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+           with:
+              path: packages/natives/native/pi_natives.linux-x64.node
+              key: ${{ steps.addon.outputs.key }}
          - name: Ensure zsh tests run
            run: |
               if ! command -v zsh; then

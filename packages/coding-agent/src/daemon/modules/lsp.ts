@@ -3,9 +3,9 @@
  *
  * One unit is one language-server process, keyed by its server identity
  * (`muxServerKey`) plus an instance index, scoped to the project of its
- * canonical cwd. A server is handed to a new client only while no session is
- * attached to it: {@link LSP_ACQUIRE_METHOD} reserves the first free instance
- * key, the client `open`s it and `attach`es with the reservation token. Each
+ * canonical cwd. Compatible TypeScript clients can share a live instance;
+ * other clients reserve an exclusive instance. Each client `open`s its
+ * unit and `attach`es with the token from {@link LSP_ACQUIRE_METHOD}. Each
  * tunnel speaks Content-Length-framed LSP JSON-RPC; the unit remaps request
  * ids per session, answers `initialize` from cache for later sessions,
  * replays diagnostics/registrations/progress, closes a session's documents
@@ -35,7 +35,7 @@ import {
 	muxServerKey,
 } from "../../lsp/mux/protocol";
 import type { LspJsonRpcId, LspJsonRpcNotification, LspJsonRpcRequest, LspJsonRpcResponse } from "../../lsp/types";
-import { uriToFile } from "../../lsp/uri";
+import { EquivalentUriMap, uriToFile } from "../../lsp/uri";
 import { advertisesWatchedFiles, WATCHED_FILES_METHOD, WatchedFilesForwarder } from "../../lsp/watched-files";
 import type {
 	DaemonModule,
@@ -70,7 +70,7 @@ type RpcMessage = LspJsonRpcRequest | LspJsonRpcResponse | LspJsonRpcNotificatio
 interface ForwardedRequest {
 	session?: Session;
 	originalId?: LspJsonRpcId;
-	drop?: boolean;
+	exclusive?: boolean;
 	initialize?: boolean;
 	resolveInternal?: () => void;
 }
@@ -89,12 +89,18 @@ interface RegistrationBatch {
 	registrations: Registration[];
 }
 
+const TypeScriptOptions = type({
+	settings: "Record<string, unknown>",
+	watchFiles: "boolean",
+	"languageId?": "string",
+});
 const ServerParams = type({
 	command: "string",
 	args: "string[]",
 	cwd: "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
+	"typescript?": TypeScriptOptions,
 });
 const UnitParams = type({
 	command: "string",
@@ -102,12 +108,18 @@ const UnitParams = type({
 	cwd: "string",
 	"env?": "Record<string, string>",
 	"initializationOptions?": "unknown",
+	"typescript?": TypeScriptOptions,
 	spawnEnv: "Record<string, string>",
 });
 const UnreserveParams = type({ scope: { kind: "'project'", dir: "string" }, key: "string", token: "string" });
 /** Every validated params value keeps its undeclared keys: messages are forwarded and replayed as received. */
 const DocumentParams = type({ textDocument: { uri: "string", version: "number" } });
 const UriParams = type({ textDocument: { uri: "string" } });
+const FullDocument = type({ uri: "string", version: "number", languageId: "string", text: "string" });
+type FullDocument = typeof FullDocument.infer;
+/** The server's copy of a TypeScript document; `fence` drops reports that may predate its open. */
+type ProjectedDocument = FullDocument & { fence?: number };
+type ClientMessage = LspJsonRpcRequest | LspJsonRpcNotification;
 const DiagnosticsParams = type({ uri: "string" });
 const ProgressParams = type({ token: "string | number", "value?": "Record<string, unknown>" });
 type DiagnosticsParams = typeof DiagnosticsParams.infer;
@@ -119,6 +131,7 @@ interface LspUnitState {
 	slot: string;
 	cwd: string;
 	label: string;
+	typescript?: boolean;
 	/** Why this unit's identity is new in its scope; see {@link LspIdentitySplit}. */
 	identitySplit?: LspIdentitySplit;
 	initializeResult: unknown;
@@ -167,6 +180,7 @@ function identityInputs(params: LspServerParams): LspServerParams {
 		cwd: params.cwd,
 		env: params.env,
 		initializationOptions: params.initializationOptions,
+		typescript: params.typescript,
 	};
 }
 
@@ -210,7 +224,8 @@ function releaseReservation(slot: string, token?: string, connectionId?: string)
 class Session {
 	readonly tunnel: ModuleTunnel;
 	readonly framer = new MessageFramer(Buffer.alloc(0));
-	readonly openUris = new Set<string>();
+	/** Full text is retained only for TypeScript, to restore a session's view between requests. */
+	readonly documents = new EquivalentUriMap<FullDocument>();
 	/** Workspace folders this session added; removed from the server when the session leaves. */
 	readonly workspaceFolders = new Map<string, unknown>();
 	readonly forwardedIds = new Map<LspJsonRpcId, LspJsonRpcId>();
@@ -266,6 +281,7 @@ interface LspServerUnitOptions {
 	cwd: string;
 	label: string;
 	identitySplit?: LspIdentitySplit;
+	typescript: boolean;
 	restored?: LspUnitState;
 }
 
@@ -280,7 +296,14 @@ class LspServerUnit implements ModuleUnit {
 	/** The server's working directory; plain relative watch globs resolve against it. */
 	readonly #cwd: string;
 	readonly #sessions = new Set<Session>();
-	readonly #documents = new Set<string>();
+	readonly #typescript: boolean;
+	#active?: Session;
+	readonly #waiting = new Map<Session, ClientMessage[]>();
+	/** TypeScript documents as the server holds them: the union of every session's view. */
+	readonly #projected = new EquivalentUriMap<ProjectedDocument>();
+	#retired = false;
+	/** Current server versions; two clients can send different text with the same version. */
+	readonly #documents = new Map<string, number>();
 	readonly #diagnostics = new Map<string, DiagnosticsParams>();
 	#registrations: RegistrationBatch[] = [];
 	readonly #progress = new Map<string | number, ProgressParams>();
@@ -312,6 +335,7 @@ class LspServerUnit implements ModuleUnit {
 		this.#cwd = options.cwd;
 		this.label = options.label;
 		this.identitySplit = options.identitySplit;
+		this.#typescript = options.typescript;
 		const restored = options.restored;
 		this.#framer = new MessageFramer(restored ? Buffer.from(restored.pending, "base64") : Buffer.alloc(0));
 		if (restored) this.#restoreState(restored);
@@ -351,9 +375,9 @@ class LspServerUnit implements ModuleUnit {
 		).unref();
 	}
 
-	/** Free for a new client: nothing attached and the process is not going away. */
+	/** Concurrent TypeScript tunnels can join even while the first client is initializing. */
 	get available(): boolean {
-		return this.#sessions.size === 0 && !this.#stopping && !this.#gone;
+		return (this.#typescript || this.#sessions.size === 0) && !this.#retired && !this.#stopping && !this.#gone;
 	}
 
 	pids(): number[] {
@@ -362,7 +386,7 @@ class LspServerUnit implements ModuleUnit {
 
 	busy(reason?: "upgrade"): boolean {
 		if (reason !== "upgrade") return this.#sessions.size > 0;
-		if (!this.#initializedSent) return true;
+		if (!this.#initializedSent || this.#waiting.size > 0 || this.#retired) return true;
 		// Count live clients' requests, not abandoned requests awaiting a cancellation response.
 		for (const session of this.#sessions) {
 			if (
@@ -415,21 +439,25 @@ class LspServerUnit implements ModuleUnit {
 	}
 
 	snapshot(): LspUnitState {
-		const workspaceFolders: unknown[] = [];
-		for (const session of this.#sessions) workspaceFolders.push(...session.workspaceFolders.values());
+		const folders = new Map<string, unknown>();
+		for (const session of this.#sessions) {
+			for (const [uri, folder] of session.workspaceFolders) folders.set(uri, folder);
+		}
+		const workspaceFolders = [...folders.values()];
 		return {
 			child: this.#child.state(),
 			slot: this.#slot,
 			cwd: this.#cwd,
 			label: this.label,
+			typescript: this.#typescript,
 			identitySplit: this.identitySplit,
 			initializeResult: this.#initializeResult,
 			initializeCached: this.#initializeCached,
 			initializedSent: this.#initializedSent,
 			registrations: this.#registrations,
-			diagnostics: [...this.#diagnostics.values()],
+			diagnostics: this.#typescript ? [] : [...this.#diagnostics.values()],
 			progress: [...this.#progress.values()],
-			documents: [...this.#documents],
+			documents: [...this.#documents.keys()],
 			workspaceFolders,
 			watchFiles: this.#watchedFiles !== undefined,
 			nextId: this.#nextId,
@@ -506,13 +534,166 @@ class LspServerUnit implements ModuleUnit {
 		}
 	}
 
+	/** The server holds this session's text for the document. */
+	#current(document: FullDocument): boolean {
+		const projected = this.#projected.get(document.uri);
+		return projected?.languageId === document.languageId && projected.text === document.text;
+	}
+
+	/** Another session relies on the server's present copy of `uri`. */
+	#sharedDocument(session: Session, uri: string): boolean {
+		for (const peer of this.#sessions) {
+			const document = peer === session ? undefined : peer.documents.get(uri);
+			if (document && this.#current(document)) return true;
+		}
+		return false;
+	}
+
+	#closeDocument(uri: string): void {
+		const projected = this.#projected.get(uri);
+		if (!projected) return;
+		this.#projected.delete(uri);
+		this.#documents.delete(projected.uri);
+		this.#diagnostics.clear();
+		this.#writeServer({
+			jsonrpc: "2.0",
+			method: "textDocument/didClose",
+			params: { textDocument: { uri: projected.uri } },
+		});
+	}
+
+	#openDocument(document: FullDocument): void {
+		// typescript-language-server answers a close with an unversioned empty report. The
+		// reply to this unknown request arrives after it, and before any report for the open.
+		const fence = this.#muxId();
+		this.#writeServer({ jsonrpc: "2.0", id: fence, method: "$/omp/viewBarrier", params: {} });
+		// Use the same monotone counter as requests: it also survives a daemon re-exec.
+		const version = this.#muxId();
+		this.#documents.set(document.uri, version);
+		this.#projected.set(document.uri, { ...document, version, fence });
+		this.#diagnostics.clear();
+		this.#writeServer({
+			jsonrpc: "2.0",
+			method: "textDocument/didOpen",
+			params: { textDocument: { ...document, version } },
+		});
+	}
+
+	/**
+	 * Give the server this session's text for each of its documents. Documents only a peer
+	 * holds stay open: tsserver unloads a project once none of its files is open, and
+	 * reloading it on every switch between two sessions costs more than the shared process saves.
+	 */
+	#project(session: Session): void {
+		this.#active = session;
+		for (const document of session.documents.values()) {
+			if (this.#current(document)) continue;
+			// Reopen each document at once: a project with no open file is dropped at the next open.
+			this.#closeDocument(document.uri);
+			this.#openDocument(document);
+		}
+	}
+
+	/** Dispatching `message` would replace text a peer's running request or diagnostics wait reads. */
+	#conflicts(session: Session, message: ClientMessage): boolean {
+		for (const document of session.documents.values()) {
+			if (this.#projected.has(document.uri) && !this.#current(document)) return true;
+		}
+		if (hasRequestId(message) || !isRecord(message.params)) return false;
+		const { textDocument } = message.params;
+		if (message.method === "textDocument/didOpen") {
+			const document = FullDocument(textDocument);
+			if (document instanceof type.errors) return false;
+			return this.#projected.has(document.uri) && !this.#current(document);
+		}
+		if (message.method !== "textDocument/didChange" || !isRecord(textDocument)) return false;
+		return typeof textDocument.uri === "string" && this.#sharedDocument(session, textDocument.uri);
+	}
+
+	#canDispatch(session: Session, message: ClientMessage): boolean {
+		// A command's workspace/applyEdit belongs to its sender. Once that sender cancelled, only
+		// another command has to wait: its edits could not be told from the abandoned one's.
+		for (const pending of this.#pending.values()) {
+			if (!pending.exclusive || pending.session === session) continue;
+			if (pending.session || message.method === "workspace/executeCommand") return false;
+		}
+		if (this.#sessions.size > 1) {
+			let pinned = false;
+			for (const peer of this.#sessions) {
+				if (peer === session) continue;
+				for (const request of peer.pendingClientRequests.values()) if (request.relay) return false;
+				// A waiter blocked on its own next edit must yield, or two simultaneous refreshes deadlock.
+				if (peer.forwardedIds.size || (peer.diagnosticWaits && !this.#waiting.has(peer))) pinned = true;
+			}
+			if (pinned && (message.method === "workspace/executeCommand" || this.#conflicts(session, message))) {
+				return false;
+			}
+		}
+		this.#project(session);
+		return true;
+	}
+
+	#drainWaiting(): void {
+		for (const [session, messages] of this.#waiting) {
+			let count = 0;
+			while (count < messages.length && this.#canDispatch(session, messages[count])) {
+				this.#dispatch(session, messages[count++]);
+			}
+			if (count === messages.length) this.#waiting.delete(session);
+			else if (count) messages.splice(0, count);
+		}
+	}
+
 	#fromSession(session: Session, message: RpcMessage): void {
 		if (session.closed) return;
 		session.lastActivity = Date.now();
 		if (!hasMethod(message)) {
 			this.#handleClientResponse(session, message);
+			this.#drainWaiting();
 			return;
 		}
+		if (this.#typescript) {
+			// The end of a wait must never queue behind the document change it was waiting for.
+			if (
+				message.method === MUX_DIAGNOSTIC_WAIT_METHOD &&
+				isRecord(message.params) &&
+				message.params.active === false
+			) {
+				const queue = this.#waiting.get(session);
+				const start = queue?.findLastIndex(item => item.method === MUX_DIAGNOSTIC_WAIT_METHOD);
+				if (queue && start !== undefined && start >= 0) queue.splice(start, 1);
+				else if (session.diagnosticWaits) session.diagnosticWaits--;
+				this.#drainWaiting();
+				return;
+			}
+			switch (message.method) {
+				case "initialize":
+				case "initialized":
+				case "shutdown":
+				case "exit":
+				case MUX_RESTART_METHOD:
+				case "$/cancelRequest":
+				case "workspace/didChangeConfiguration":
+					break;
+				default: {
+					const queue = this.#waiting.get(session);
+					if (queue) {
+						queue.push(message);
+						return;
+					}
+					if (!this.#canDispatch(session, message)) {
+						this.#waiting.set(session, [message]);
+						this.#drainWaiting();
+						return;
+					}
+				}
+			}
+		}
+		this.#dispatch(session, message);
+		this.#drainWaiting();
+	}
+
+	#dispatch(session: Session, message: ClientMessage): void {
 		const request = hasRequestId(message);
 		switch (message.method) {
 			case MUX_DIAGNOSTIC_WAIT_METHOD:
@@ -525,6 +706,12 @@ class LspServerUnit implements ModuleUnit {
 				break;
 			case MUX_RESTART_METHOD:
 				if (!request) {
+					if (this.#sessions.size > 1) {
+						this.#retired = true;
+						this.#closeSession(session);
+						session.tunnel.close();
+						return;
+					}
 					this.#stopReason ??= "restart requested";
 					this.#killServer();
 					return;
@@ -567,9 +754,44 @@ class LspServerUnit implements ModuleUnit {
 				if (!request) {
 					const params = DocumentParams(message.params);
 					if (params instanceof type.errors) return;
-					session.openUris.add(params.textDocument.uri);
-					this.#documents.add(params.textDocument.uri);
+					if (this.#typescript) {
+						const document = FullDocument(params.textDocument);
+						if (document instanceof type.errors) return;
+						session.documents.set(document.uri, document);
+						if (this.#current(document)) {
+							const report = this.#diagnostics.get(document.uri);
+							if (report) this.#sendDiagnostics(session, document, report);
+						} else {
+							this.#closeDocument(document.uri);
+							this.#openDocument(document);
+						}
+						return;
+					}
+					this.#documents.set(params.textDocument.uri, params.textDocument.version);
 					this.#writeServer(message);
+					return;
+				}
+				break;
+			case "textDocument/didChange":
+				if (!request && this.#typescript) {
+					const params = DocumentParams(message.params);
+					if (params instanceof type.errors || !isRecord(message.params)) return;
+					const document = session.documents.get(params.textDocument.uri);
+					const changes = message.params.contentChanges;
+					// OMP sends a single full-text replacement, including for pending disk writes.
+					const change = Array.isArray(changes) && changes.length === 1 ? changes[0] : undefined;
+					const projected = document && this.#projected.get(document.uri);
+					if (!projected || !isRecord(change) || typeof change.text !== "string" || change.range) return;
+					document.version = params.textDocument.version;
+					document.text = change.text;
+					this.#diagnostics.clear();
+					projected.text = change.text;
+					projected.version = this.#muxId();
+					this.#documents.set(projected.uri, projected.version);
+					this.#writeServer({
+						...message,
+						params: { ...message.params, textDocument: { uri: projected.uri, version: projected.version } },
+					});
 					return;
 				}
 				break;
@@ -577,19 +799,27 @@ class LspServerUnit implements ModuleUnit {
 				if (!request) {
 					const params = UriParams(message.params);
 					if (params instanceof type.errors) return;
-					session.openUris.delete(params.textDocument.uri);
-					// Safe to forward: a server is handed out only while no session is attached,
-					// so no other session holds an overlay of this document on this server.
-					this.#documents.delete(params.textDocument.uri);
-					this.#writeServer(message);
+					const { uri } = params.textDocument;
+					if (!this.#typescript) {
+						this.#documents.delete(uri);
+						this.#writeServer(message);
+						return;
+					}
+					session.documents.delete(uri);
+					if (!this.#sharedDocument(session, uri)) this.#closeDocument(uri);
 					return;
 				}
 				break;
 			case "workspace/didChangeWorkspaceFolders":
 				if (!request) {
-					this.#trackWorkspaceFolders(session, message);
+					const event = this.#trackWorkspaceFolders(session, message);
 					void this.#watchedFiles?.refresh();
-					this.#writeServer(message);
+					if (!this.#typescript) {
+						this.#writeServer(message);
+					} else if (event.added.length || event.removed.length) {
+						this.#diagnostics.clear();
+						this.#writeServer({ ...message, params: { event } });
+					}
 					return;
 				}
 				break;
@@ -598,6 +828,7 @@ class LspServerUnit implements ModuleUnit {
 					// A client reporting its own writes: the unit's watcher skips echoing them.
 					this.#watchedFiles?.announced(message.params);
 					this.#writeServer(message);
+					if (this.#typescript) this.#diagnostics.clear();
 					return;
 				}
 				break;
@@ -607,19 +838,37 @@ class LspServerUnit implements ModuleUnit {
 					const originalId = message.params.id;
 					if (typeof originalId !== "string" && typeof originalId !== "number") return;
 					const muxId = session.forwardedIds.get(originalId);
-					if (muxId !== undefined) this.#writeServer({ ...message, params: { ...message.params, id: muxId } });
+					if (muxId !== undefined) {
+						session.forwardedIds.delete(originalId);
+						this.#cancelRequest(muxId);
+					} else {
+						const queue = this.#waiting.get(session);
+						const index = queue?.findIndex(item => hasRequestId(item) && item.id === originalId);
+						if (queue && index !== undefined && index >= 0) queue.splice(index, 1);
+					}
 					return;
 				}
 				break;
 		}
 		if (request) {
 			const muxId = this.#muxId();
-			this.#pending.set(muxId, { session, originalId: message.id });
+			this.#pending.set(muxId, {
+				session,
+				originalId: message.id,
+				exclusive: this.#typescript && message.method === "workspace/executeCommand",
+			});
 			session.forwardedIds.set(message.id, muxId);
 			this.#writeServer({ ...message, id: muxId });
 			return;
 		}
 		this.#writeServer(message);
+	}
+
+	#cancelRequest(id: LspJsonRpcId): void {
+		this.#writeServer({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id } });
+		// A late reply is dropped either way; a command's entry stays to disown its late edits.
+		if (this.#pending.get(id)?.exclusive) this.#pending.set(id, { exclusive: true });
+		else this.#pending.delete(id);
 	}
 
 	#initialize(session: Session, message: LspJsonRpcRequest): void {
@@ -655,15 +904,35 @@ class LspServerUnit implements ModuleUnit {
 		});
 	}
 
-	#trackWorkspaceFolders(session: Session, message: LspJsonRpcNotification): void {
+	#folderHeldByPeer(session: Session, uri: string): boolean {
+		for (const peer of this.#sessions) {
+			if (peer !== session && peer.workspaceFolders.has(uri)) return true;
+		}
+		return false;
+	}
+
+	/** Record a session's folder change; returns the part no other session's folders cover. */
+	#trackWorkspaceFolders(session: Session, message: LspJsonRpcNotification): { added: unknown[]; removed: unknown[] } {
+		const added: unknown[] = [];
+		const removed: unknown[] = [];
 		const event = isRecord(message.params) ? message.params.event : undefined;
-		if (!isRecord(event)) return;
+		if (!isRecord(event)) return { added, removed };
 		const folders = (value: unknown): Array<{ uri: string } & Record<string, unknown>> =>
 			Array.isArray(value)
 				? value.filter((folder): folder is { uri: string } => isRecord(folder) && typeof folder.uri === "string")
 				: [];
-		for (const folder of folders(event.removed)) session.workspaceFolders.delete(folder.uri);
-		for (const folder of folders(event.added)) session.workspaceFolders.set(folder.uri, folder);
+		for (const folder of folders(event.removed)) {
+			if (session.workspaceFolders.delete(folder.uri) && !this.#folderHeldByPeer(session, folder.uri)) {
+				removed.push(folder);
+			}
+		}
+		for (const folder of folders(event.added)) {
+			if (!session.workspaceFolders.has(folder.uri) && !this.#folderHeldByPeer(session, folder.uri)) {
+				added.push(folder);
+			}
+			session.workspaceFolders.set(folder.uri, folder);
+		}
+		return { added, removed };
 	}
 
 	#fromServerBytes(chunk: Uint8Array): void {
@@ -685,6 +954,16 @@ class LspServerUnit implements ModuleUnit {
 		}
 	}
 
+	#sendDiagnostics(session: Session, target: FullDocument, params: DiagnosticsParams): void {
+		const version = "version" in params ? params.version : undefined;
+		session.send({
+			jsonrpc: "2.0",
+			method: "textDocument/publishDiagnostics",
+			params:
+				typeof version === "number" && version !== target.version ? { ...params, version: target.version } : params,
+		});
+	}
+
 	#fromServer(message: RpcMessage): void {
 		if (!hasMethod(message)) {
 			this.#handleServerResponse(message);
@@ -697,6 +976,20 @@ class LspServerUnit implements ModuleUnit {
 		if (message.method === "textDocument/publishDiagnostics") {
 			const params = DiagnosticsParams(message.params);
 			if (params instanceof type.errors) return;
+			if (this.#typescript) {
+				const source = this.#projected.get(params.uri);
+				if (!source || !isRecord(message.params)) return;
+				const version = message.params.version;
+				if (typeof version === "number" ? version !== source.version : source.fence !== undefined) return;
+				this.#diagnostics.set(source.uri, params);
+				for (const session of this.#sessions) {
+					const target = session.documents.get(source.uri);
+					// A queued change means the client already moved past the text this report describes.
+					if (!target || this.#waiting.has(session) || !this.#current(target)) continue;
+					this.#sendDiagnostics(session, target, params);
+				}
+				return;
+			}
 			// Freshly parsed and never mutated: stored as-is for replay to later sessions.
 			this.#diagnostics.set(params.uri, params);
 			this.#broadcast({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params });
@@ -715,7 +1008,12 @@ class LspServerUnit implements ModuleUnit {
 	#handleServerResponse(message: LspJsonRpcResponse): void {
 		if (message.id === undefined) return;
 		const pending = this.#pending.get(message.id);
-		if (!pending) return;
+		if (!pending) {
+			for (const document of this.#projected.values()) {
+				if (document.fence === message.id) document.fence = undefined;
+			}
+			return;
+		}
 		this.#pending.delete(message.id);
 		if (pending.resolveInternal) {
 			pending.resolveInternal();
@@ -737,9 +1035,14 @@ class LspServerUnit implements ModuleUnit {
 			return;
 		}
 		const session = pending.session;
-		if (!session || session.closed || pending.drop || pending.originalId === undefined) return;
+		if (!session) {
+			if (pending.exclusive) this.#drainWaiting();
+			return;
+		}
+		if (session.closed || pending.originalId === undefined) return;
 		session.forwardedIds.delete(pending.originalId);
 		session.send({ ...message, id: pending.originalId });
+		this.#drainWaiting();
 	}
 
 	#handleServerRequest(message: LspJsonRpcRequest): void {
@@ -779,10 +1082,20 @@ class LspServerUnit implements ModuleUnit {
 			}
 			return;
 		}
-		// Client-side effects such as applyEdit must reach exactly one, most recently active omp.
-		let focus: Session | undefined;
-		for (const session of this.#sessions) {
-			if (!focus || session.lastActivity > focus.lastActivity) focus = session;
+		if (message.method === "workspace/applyEdit" && this.#typescript) {
+			for (const pending of this.#pending.values()) {
+				if (pending.exclusive && !pending.session) {
+					this.#writeServer(rpcError(message.id, -32800, "command cancelled"));
+					return;
+				}
+			}
+		}
+		// A queued client isn't the owner of a server-initiated edit.
+		let focus = this.#active;
+		if (!focus) {
+			for (const session of this.#sessions) {
+				if (!focus || session.lastActivity > focus.lastActivity) focus = session;
+			}
 		}
 		if (!focus) {
 			this.#writeServer(rpcError(message.id, -32601, "no client attached"));
@@ -818,8 +1131,10 @@ class LspServerUnit implements ModuleUnit {
 				params: batch,
 			});
 		}
-		for (const params of this.#diagnostics.values()) {
-			session.send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params });
+		if (!this.#typescript) {
+			for (const params of this.#diagnostics.values()) {
+				session.send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params });
+			}
 		}
 		for (const params of this.#progress.values()) {
 			session.send({ jsonrpc: "2.0", method: "$/progress", params });
@@ -856,23 +1171,41 @@ class LspServerUnit implements ModuleUnit {
 			this.#killServer();
 			return;
 		}
-		for (const uri of session.openUris) {
-			this.#documents.delete(uri);
-			this.#writeServer({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } });
+		this.#waiting.delete(session);
+		if (this.#active === session) this.#active = undefined;
+		if (this.#typescript) {
+			for (const document of session.documents.values()) {
+				if (!this.#sharedDocument(session, document.uri)) this.#closeDocument(document.uri);
+			}
+		} else {
+			for (const uri of this.#documents.keys()) {
+				this.#writeServer({ jsonrpc: "2.0", method: "textDocument/didClose", params: { textDocument: { uri } } });
+			}
+			this.#documents.clear();
+		}
+		for (const request of session.pendingClientRequests.values()) {
+			if (request.relay && request.serverId !== undefined) {
+				this.#writeServer(rpcError(request.serverId, -32800, "client disconnected"));
+			}
 		}
 		for (const [muxId, pending] of this.#pending) {
 			if (pending.session !== session) continue;
-			pending.drop = true;
-			this.#writeServer({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id: muxId } });
+			this.#cancelRequest(muxId);
 		}
-		if (session.workspaceFolders.size > 0) {
+		const removed: unknown[] = [];
+		for (const [uri, folder] of session.workspaceFolders) {
+			if (!this.#folderHeldByPeer(session, uri)) removed.push(folder);
+		}
+		if (removed.length > 0) {
 			this.#writeServer({
 				jsonrpc: "2.0",
 				method: "workspace/didChangeWorkspaceFolders",
-				params: { event: { added: [], removed: [...session.workspaceFolders.values()] } },
+				params: { event: { added: [], removed } },
 			});
 		}
 		void this.#watchedFiles?.refresh();
+		if (this.#retired && this.#sessions.size === 0) this.#killServer();
+		this.#drainWaiting();
 	}
 
 	#serverExited(code: number): void {
@@ -894,6 +1227,8 @@ class LspServerUnit implements ModuleUnit {
 			void Promise.race([tunnel.drained(), Bun.sleep(EXITED_LINK_CLOSE_MS)]).then(() => tunnel.close());
 		}
 		this.#sessions.clear();
+		this.#waiting.clear();
+		this.#active = undefined;
 	}
 
 	async #shutdownGracefully(): Promise<void> {
@@ -924,7 +1259,7 @@ class LspServerUnit implements ModuleUnit {
 	}
 }
 
-/** Reserve the first instance of `params`' server identity that no session is attached to. */
+/** TypeScript clients share a slot. Other clients need a free, exclusive instance. */
 async function acquire(context: ModuleContext, params: unknown, client: ModuleClient): Promise<LspAcquireResult> {
 	const server = ServerParams(params);
 	if (server instanceof type.errors) throw new Error(`invalid lsp acquire params: ${server.summary}`);
@@ -952,16 +1287,15 @@ async function acquire(context: ModuleContext, params: unknown, client: ModuleCl
 	for (let index = 0; ; index++) {
 		const key = lspInstanceKey(identity, index);
 		const slot = slotKey(scope, key);
-		if (reservations.has(slot)) continue;
+		if (!server.typescript && reservations.has(slot)) continue;
 		const unit = context.unit(scope, key);
 		if (unit && !(unit instanceof LspServerUnit && unit.available)) continue;
 		const token = Bun.randomUUIDv7();
-		const timer = setTimeout(() => releaseReservation(slot, token), RESERVATION_MS);
-		timer.unref();
 		// The identity's first unit in a scope where the same command already runs: one
 		// server split into several identities. Name the inputs that differ.
 		const inputs = identityInputs(server);
-		const identitySplit = index === 0 && !unit ? findIdentitySplit(scope, inputs) : undefined;
+		const identitySplit =
+			index === 0 && !unit && !reservations.has(slot) ? findIdentitySplit(scope, inputs) : undefined;
 		if (identitySplit) {
 			logger.debug("Shared LSP server identity split", {
 				command: path.basename(server.command),
@@ -970,7 +1304,13 @@ async function acquire(context: ModuleContext, params: unknown, client: ModuleCl
 				...identitySplit,
 			});
 		}
-		reservations.set(slot, { token, connectionId: client.connectionId, timer, inputs, identitySplit });
+		// Only exclusive slots need to block another acquire. Keep the first reservation
+		// for identity-split reporting until the shared unit opens.
+		if (!reservations.has(slot)) {
+			const timer = setTimeout(() => releaseReservation(slot, token), RESERVATION_MS);
+			timer.unref();
+			reservations.set(slot, { token, connectionId: client.connectionId, timer, inputs, identitySplit });
+		}
 		return identitySplit ? { scope, key, token, identitySplit } : { scope, key, token };
 	}
 }
@@ -1002,6 +1342,7 @@ export const lspModule: DaemonModule = {
 			slot,
 			cwd: params.cwd,
 			label: serverLabel(params.command, request.key),
+			typescript: params.typescript !== undefined,
 			identitySplit: reservations.get(slot)?.identitySplit,
 		});
 		unitInputs.set(slot, inputs);
@@ -1035,6 +1376,7 @@ export const lspModule: DaemonModule = {
 			cwd: restored.cwd,
 			label: restored.label,
 			identitySplit: restored.identitySplit,
+			typescript: restored.typescript === true,
 			restored,
 		});
 	},

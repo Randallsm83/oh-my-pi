@@ -138,6 +138,24 @@ omp skill list
 
 `omp skill list` prints the skills a session in the current directory would load, with any warnings. Run `omp skill` with no arguments for the full list of actions, including `publish` for sharing your own.
 
+### Skills from skills.sh
+
+omp also installs from the [skills.sh](https://skills.sh) catalog. Its skills are folders in GitHub repositories, named `owner/repo@skill`:
+
+```sh
+omp skill search "pdf" --registry https://skills.sh
+omp skill info anthropics/skills@pdf
+omp skill install anthropics/skills@pdf
+omp skill update
+omp skill uninstall anthropics/skills@pdf
+```
+
+Set `skills.registryUrl` to `https://skills.sh` to make `/skills search` and `omp skill search` use that catalog without the flag. Installing, updating and removing an `owner/repo@skill` works with either setting, in a session too: `/skills install anthropics/skills@pdf`.
+
+A skills.sh skill is copied into `.agents/skills/<name>` in the project, or `~/.agents/skills/<name>` with `-g`. It is not recorded in `.omp/skills.json`. `update` replaces it when its folder changed on the repository's default branch. omp refuses to overwrite a skill in that directory that it did not install from skills.sh.
+
+GitHub allows 60 anonymous requests an hour, and each repository costs two. Set `GITHUB_TOKEN` or `GH_TOKEN` to raise the limit or to reach a private repository.
+
 ## Learned skills
 
 With auto-learn on, omp can write skills for itself. After the agent finishes, omp prompts it to capture what it learned, and that can create a new skill or improve an existing one. Auto-learn is experimental and off by default. Turn it on with **Auto-Learn (experimental)** in `/settings`, or:

@@ -50,12 +50,16 @@ export interface SkillCommandArgs extends SkillInvocation {
 export const SKILL_USAGE = `Usage: omp skill <action> [...]
 
 Install and discover:
-  install [@scope/name[@range]...] [-g] [--yes]   Install skills (no specs: install from skills.json)
+  install [spec...] [-g] [--yes]                  Install skills (no specs: install from skills.json)
   update [name...] [-g] [--yes]                   Update installed skills within their ranges
   uninstall <name...> [-g]                        Remove installed skills
   search <query> [--sort relevance|downloads|recent] [--json]
-  info <@scope/name[@version]> [--json]
+  info <spec> [--json]
   list [dir] [--json]                             Skills a session in dir resolves, with warnings
+
+A spec is @scope/name[@range] on a Skillshare registry, or owner/repo@skill for a
+skills.sh skill: a GitHub folder installed into .agents/skills. Search skills.sh
+with --registry https://skills.sh or by setting skills.registryUrl to it.
 
 Publish and manage:
   publish [dir] [--scope s] [--tag t] [--dry-run] [--allow-secrets]
@@ -70,7 +74,7 @@ Publish and manage:
   token revoke <id>
   import <file.skill>                             Publish a Claude .skill archive
 
-Management commands accept --registry <url> (default: skills.registryUrl).
+Every command that contacts a registry accepts --registry <url> (default: skills.registryUrl).
 `;
 
 function specOrThrow(raw: string | undefined, usage: string): SkillSpec {
@@ -427,9 +431,21 @@ const HANDLERS = {
 	token: handleToken,
 	import: handleImport,
 	install: ({ args, flags, cwd }) =>
-		installSkills({ specs: args, global: flags.global === true, yes: flags.yes === true, cwd }),
+		installSkills({
+			specs: args,
+			global: flags.global === true,
+			yes: flags.yes === true,
+			cwd,
+			registry: flags.registry,
+		}),
 	update: ({ args, flags, cwd }) =>
-		updateSkills({ names: args, global: flags.global === true, yes: flags.yes === true, cwd }),
+		updateSkills({
+			names: args,
+			global: flags.global === true,
+			yes: flags.yes === true,
+			cwd,
+			registry: flags.registry,
+		}),
 	uninstall: async ({ args, flags, cwd }) => {
 		if (args.length === 0) throw new CliUsageError("usage: omp skill uninstall <name...> [-g]");
 		return uninstallSkills({ names: args, global: flags.global === true, cwd });
@@ -439,11 +455,13 @@ const HANDLERS = {
 			query: requireArg(args.join(" ").trim(), "usage: omp skill search <query>"),
 			sort: flags.sort ?? "relevance",
 			json: flags.json === true,
+			registry: flags.registry,
 		}),
 	info: async ({ args, flags }) =>
 		showSkillInfo({
-			spec: requireArg(args[0], "usage: omp skill info <@scope/name[@version]>"),
+			spec: requireArg(args[0], "usage: omp skill info <@scope/name[@version] | owner/repo@skill>"),
 			json: flags.json === true,
+			registry: flags.registry,
 		}),
 	list: ({ args, cwd, flags }) => handleSkillList(args, cwd, flags.json === true),
 } satisfies Record<string, (cmd: SkillInvocation) => Promise<number>>;

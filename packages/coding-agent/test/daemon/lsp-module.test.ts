@@ -50,6 +50,7 @@ interface FakeState {
 	initializeCount: number;
 	open: Record<string, string>;
 	closed: string[];
+	closedWhileHeld: string[];
 	requestIds: Array<string | number>;
 	commands: number;
 	env: { mark: string | null; daemonDir: string | null };
@@ -449,6 +450,66 @@ describe("daemon lsp module", () => {
 		expect(report.params).toMatchObject({ uri: own, diagnostics: [{ message: "after" }] });
 		peer.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: false });
 		expect((await session.state()).open[shared.uri]).toBe("mine");
+	});
+
+	test("a queued save does not withhold the report for the saved file", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const session = await connect(client, server);
+		const peer = await connect(client, server);
+		await Promise.all([session.initialize(), peer.initialize()]);
+		const uri = "file:///saved.ts";
+		session.notify("textDocument/didOpen", {
+			textDocument: { uri, languageId: "typescript", version: 1, text: "saved" },
+		});
+		await session.state();
+		peer.send(
+			encodeMessageFrame({ jsonrpc: "2.0", id: 70, method: "workspace/executeCommand", params: { hold: true } }),
+		);
+		await peer.state();
+		// Queued behind the peer's running command; a save does not change the text.
+		session.notify("textDocument/didSave", { textDocument: { uri } });
+		await peer.request("fake/publish", { textDocument: { uri } });
+		const report = await waitFor(
+			() => session.messages.find(m => m.method === "textDocument/publishDiagnostics"),
+			"the report for the saved file",
+		);
+		expect(report.params).toMatchObject({ uri, diagnostics: [{ message: "saved" }] });
+	});
+
+	test("reopening a peer-held file for its report waits for the peer's running request", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const second = await connect(client, server);
+		await Promise.all([first.initialize(), second.initialize()]);
+		const uri = "file:///pinned.ts";
+		const document = { uri, languageId: "typescript", version: 1, text: "same" };
+		first.notify("textDocument/didOpen", { textDocument: document });
+		first.send(encodeMessageFrame({ jsonrpc: "2.0", id: 50, method: "fake/echo", params: { hold: true } }));
+		await first.state();
+		second.notify("textDocument/didOpen", { textDocument: document });
+		// The first session's request may still read the file.
+		expect((await first.state()).closedWhileHeld).toEqual([]);
+		first.notify("fake/release", {});
+		expect(await second.state()).toMatchObject({ open: { [uri]: "same" }, closed: [uri], closedWhileHeld: [] });
+	});
+
+	test("a peer's diagnostics wait does not hold back reopening a file for its report", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const second = await connect(client, server);
+		await Promise.all([first.initialize(), second.initialize()]);
+		const uri = "file:///waited.ts";
+		const document = { uri, languageId: "typescript", version: 1, text: "same" };
+		first.notify("textDocument/didOpen", { textDocument: document });
+		first.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: true });
+		await first.state();
+		second.notify("textDocument/didOpen", { textDocument: document });
+		// No request in flight: the reopen goes ahead, and its report also reaches the waiter.
+		expect(await second.state()).toMatchObject({ open: { [uri]: "same" }, closed: [uri] });
+		first.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: false });
 	});
 
 	test("a TypeScript session disconnecting mid-request frees the server and drops its late reply", async () => {

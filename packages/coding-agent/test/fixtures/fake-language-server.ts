@@ -3,8 +3,8 @@
  * Content-Length-framed JSON-RPC and exposes its own observations through
  * private methods:
  *
- * - `fake/state` (request): pid, ppid, initialize count, open texts by URI, closed URIs,
- *   the number of commands and every request id it received, and the `FAKE_LS_MARK` / `OMP_DAEMON_DIR`
+ * - `fake/state` (request): pid, ppid, initialize count, open texts by URI, closed URIs (also those
+ *   closed while a request was held), the number of commands and every request id it received, and the `FAKE_LS_MARK` / `OMP_DAEMON_DIR`
  *   values of its own environment.
  * - `fake/echo` (request, `{ value, hold? }`): answers `{ value }`; with `hold`
  *   the answer waits for a `fake/release` notification.
@@ -34,6 +34,7 @@ let initializeCount = 0;
 const openDocuments = new Map<string, string>();
 const versions = new Map<string, number>();
 const closedDocuments: string[] = [];
+const closedWhileHeld: string[] = [];
 const requestIds: Array<string | number> = [];
 const held: Array<() => void> = [];
 const drains: Array<() => void> = [];
@@ -90,6 +91,7 @@ async function handle(message: Message): Promise<void> {
 				openDocuments.delete(uri);
 				versions.delete(uri);
 				closedDocuments.push(uri);
+				if (held.length > 0) closedWhileHeld.push(uri);
 				process.stdout.write(
 					frame({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics: [] } }),
 				);
@@ -116,6 +118,7 @@ async function handle(message: Message): Promise<void> {
 				initializeCount,
 				open: Object.fromEntries(openDocuments),
 				closed: closedDocuments,
+				closedWhileHeld,
 				requestIds,
 				commands: commandCount,
 				env: {

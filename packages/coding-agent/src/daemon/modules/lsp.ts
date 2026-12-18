@@ -598,8 +598,11 @@ class LspServerUnit implements ModuleUnit {
 		}
 	}
 
-	/** Dispatching `message` would replace text a peer's running request or diagnostics wait reads. */
-	#conflicts(session: Session, message: ClientMessage): boolean {
+	/**
+	 * Dispatching `message` would replace text a peer's running request or diagnostics wait reads.
+	 * `requesting`: a peer has a request in flight, which a same-text close and reopen could also disturb.
+	 */
+	#conflicts(session: Session, message: ClientMessage, requesting: boolean): boolean {
 		for (const document of session.documents.values()) {
 			if (this.#projected.has(document.uri) && !this.#current(document)) return true;
 		}
@@ -608,7 +611,9 @@ class LspServerUnit implements ModuleUnit {
 		if (message.method === "textDocument/didOpen") {
 			const document = FullDocument(textDocument);
 			if (document instanceof type.errors) return false;
-			return this.#projected.has(document.uri) && !this.#current(document);
+			if (!this.#projected.has(document.uri)) return false;
+			// With no report to replay, the open closes and reopens the file: a running request could read it closed.
+			return !this.#current(document) || (requesting && !this.#diagnostics.has(document.uri));
 		}
 		if (message.method !== "textDocument/didChange" || !isRecord(textDocument)) return false;
 		return typeof textDocument.uri === "string" && this.#sharedDocument(session, textDocument.uri);
@@ -623,13 +628,19 @@ class LspServerUnit implements ModuleUnit {
 		}
 		if (this.#sessions.size > 1) {
 			let pinned = false;
+			let requesting = false;
 			for (const peer of this.#sessions) {
 				if (peer === session) continue;
 				for (const request of peer.pendingClientRequests.values()) if (request.relay) return false;
+				if (peer.forwardedIds.size) requesting = true;
 				// A waiter blocked on its own next edit must yield, or two simultaneous refreshes deadlock.
-				if (peer.forwardedIds.size || (peer.diagnosticWaits && !this.#waiting.has(peer))) pinned = true;
+				if (peer.diagnosticWaits && !this.#waiting.has(peer)) pinned = true;
 			}
-			if (pinned && (message.method === "workspace/executeCommand" || this.#conflicts(session, message))) {
+			pinned ||= requesting;
+			if (
+				pinned &&
+				(message.method === "workspace/executeCommand" || this.#conflicts(session, message, requesting))
+			) {
 				return false;
 			}
 		}
@@ -1003,12 +1014,14 @@ class LspServerUnit implements ModuleUnit {
 				for (const session of this.#sessions) {
 					const target = session.documents.get(source.uri);
 					if (!target || !this.#current(target)) continue;
-					// A queued notification for this document means the client moved past the reported text.
+					// A queued text change for this document means the client moved past the reported text.
 					const queued = this.#waiting
 						.get(session)
 						?.some(
 							item =>
-								!hasRequestId(item) &&
+								(item.method === "textDocument/didChange" ||
+									item.method === "textDocument/didClose" ||
+									item.method === "textDocument/didOpen") &&
 								isRecord(item.params) &&
 								isRecord(item.params.textDocument) &&
 								typeof item.params.textDocument.uri === "string" &&

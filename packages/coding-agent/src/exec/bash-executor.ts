@@ -435,6 +435,8 @@ export async function applyDirenvPreflight(
 const shellSessions = new Map<string, Shell>();
 /** Session keys with a command currently in flight on the persistent Shell. */
 const shellSessionsInUse = new Set<string>();
+/** Session keys whose Shell ran a command itself, not only an external user shell's one-shot child. */
+const statefulShellSessions = new Set<string>();
 
 /**
  * Shells retained past their turn because a background (`nohup`/`&`) job is
@@ -575,6 +577,7 @@ async function releasePersistentShell(
 	// settled here.
 	if (!releasedWhileInUse) {
 		shellSessions.delete(sessionKey);
+		statefulShellSessions.delete(sessionKey);
 	}
 	// Dropping the only reference to a per-call `:async:` or released Shell
 	// SIGKILLs any `nohup`/`&` children (kill-on-drop). If the command left a live
@@ -638,13 +641,17 @@ export function releaseShellSessions(agentSessionKey: string | undefined): void 
 	for (const [key, shell] of shellSessions) {
 		if (!isShellSessionOwnedBy(key, agentSessionKey)) continue;
 		shellSessions.delete(key);
+		statefulShellSessions.delete(key);
 		if (!shellSessionsInUse.has(key)) void retainShellWithLiveBackgroundJobs(shell, key);
 	}
 }
 
-/** Even a shell without live jobs can own variables, functions or a working directory. */
+/**
+ * Even a shell without live jobs can own variables, functions or a working directory. A Shell that
+ * only launched an external user shell holds none: that shell's state ended with its process.
+ */
 export function hasResidentShell(): boolean {
-	return shellSessions.size > 0 || shellSessionsInUse.size > 0 || retainedShells.size > 0;
+	return statefulShellSessions.size > 0 || shellSessionsInUse.size > 0 || retainedShells.size > 0;
 }
 
 /**
@@ -1086,6 +1093,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		minimizer,
 	};
 	const sessionKey = buildSessionKey(shell, prefix, snapshotPath, sessionEnv, options?.sessionKey, minimizer);
+	// Commands run on the Shell (or on a fork carried back into it) leave state behind; an external
+	// user shell's run does not.
+	if (!useExternalUserShell) statefulShellSessions.add(sessionKey);
 
 	// A persistent Shell runs one command at a time (the native session is a
 	// mutex-guarded queue and `abort()` kills every in-flight run on it). When

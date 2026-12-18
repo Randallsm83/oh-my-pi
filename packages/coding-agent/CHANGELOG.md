@@ -4,7 +4,7 @@
 
 ### Added
 
-- Windows terminal sessions can opt into idle hibernation with `OMP_HIBERNATE_MS`. Typing or an incoming peer message wakes the same conversation with its live Python and JavaScript eval workers.
+- Windows terminal sessions can opt into idle hibernation with `OMP_HIBERNATE_MS`. Typing or an incoming peer message wakes the same conversation with its live Python and JavaScript eval workers. `OMP_HIBERNATE_SAFE_EXTENSIONS` lets extensions you vouch for park without registering for hibernation.
 - Terminal extensions can color the used portion of the embedded context gauge by category without adding a row to the prompt.
 - `omp skill` and `/skills` work with skills.sh. Set `skills.registryUrl` to `https://skills.sh` (or pass `--registry https://skills.sh`) to search its catalog, and install, inspect, update or uninstall its skills with `owner/repo@skill`. They land in `.agents/skills` (`-g`: `~/.agents/skills`) and update to the repository's latest commit.
 - `/review` now accounts for every reported concern and withholds approval on missing evidence. Use `--scoped` for named fixes, `--full` for a focused whole-change review, and `--previous <sha>` to check corrections against an earlier revision.

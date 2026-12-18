@@ -38,6 +38,17 @@ import {
 	writeSkillsLock,
 	writeSkillsManifest,
 } from "./manifest";
+import {
+	formatSkillsShInfo,
+	formatSkillsShSearch,
+	installSkillsShSkills,
+	isSkillsShRegistry,
+	parseSkillsShSpec,
+	resolveSkillsShSkill,
+	searchSkillsSh,
+	uninstallSkillsShSkills,
+	updateSkillsShSkills,
+} from "./skills-sh";
 import { readTar } from "./tar";
 
 /** `1.2.3`, `v1.2.3`, `1.2.3-beta.1+build` — an exact version rather than a range or tag. */
@@ -194,7 +205,7 @@ export interface ScriptApprovalRequest {
 	id: string;
 	version: string;
 	/** Executables and everything under `scripts/`. */
-	files: SkillFile[];
+	files: Pick<SkillFile, "path" | "executable">[];
 }
 
 export interface SkillInstallHooks {
@@ -355,8 +366,14 @@ export async function installSkillPackages(
 	const paths = await getSkillsInstallPaths(opts);
 	const [manifest, lock] = await Promise.all([readSkillsManifest(paths.manifest), readSkillsLock(paths.lock)]);
 	const plans: PlannedInstall[] = [];
+	// `owner/repo@skill` specs come from skills.sh, not the registry.
+	const catalogSpecs: string[] = [];
 
 	for (const spec of opts.specs) {
+		if (parseSkillsShSpec(spec)) {
+			catalogSpecs.push(spec);
+			continue;
+		}
 		const parsed = parseSkillSpec(spec);
 		if (!parsed) throw new Error(`Invalid skill spec "${spec}": expected @scope/name[@version|range|tag]`);
 		const packument = await fetchPackument(client, parsed.scope, parsed.name);
@@ -399,7 +416,8 @@ export async function installSkillPackages(
 		}
 	}
 
-	return applyPlans(client, plans, { paths, manifest, lock, cwd: opts.cwd, yes: opts.yes }, hooks);
+	const changes = await applyPlans(client, plans, { paths, manifest, lock, cwd: opts.cwd, yes: opts.yes }, hooks);
+	return changes.concat(await installSkillsShSkills({ ...opts, specs: catalogSpecs }, hooks));
 }
 
 export interface UpdateSkillPackagesOptions {
@@ -422,7 +440,9 @@ export async function updateSkillPackages(
 ): Promise<SkillChange[]> {
 	const paths = await getSkillsInstallPaths(opts);
 	const [manifest, lock] = await Promise.all([readSkillsManifest(paths.manifest), readSkillsLock(paths.lock)]);
-	const ids = opts.names.length > 0 ? opts.names : Object.keys(manifest.skills);
+	const catalogNames = opts.names.filter(name => parseSkillsShSpec(name) !== null);
+	const ids =
+		opts.names.length > 0 ? opts.names.filter(name => !catalogNames.includes(name)) : Object.keys(manifest.skills);
 	const plans: PlannedInstall[] = [];
 	for (const id of ids) {
 		const parsed = parseSkillId(id);
@@ -432,7 +452,11 @@ export async function updateSkillPackages(
 		const packument = await fetchPackument(client, parsed.scope, parsed.name);
 		plans.push(planFromResolution(parsed.scope, parsed.name, range, resolveSkillVersion(packument, range), hooks));
 	}
-	return applyPlans(client, plans, { paths, manifest, lock, cwd: opts.cwd, yes: opts.yes === true }, hooks);
+	const yes = opts.yes === true;
+	const changes = await applyPlans(client, plans, { paths, manifest, lock, cwd: opts.cwd, yes }, hooks);
+	// Without names, every skills.sh install in the scope is checked as well.
+	if (opts.names.length > 0 && catalogNames.length === 0) return changes;
+	return changes.concat(await updateSkillsShSkills({ ...opts, names: catalogNames, yes }, hooks));
 }
 
 /** Remove packages from the manifest and lock, pruning their store dirs. Returns removed ids. */
@@ -441,6 +465,13 @@ export async function uninstallSkillPackages(opts: {
 	global: boolean;
 	cwd: string;
 }): Promise<string[]> {
+	const catalogNames = opts.names.filter(name => parseSkillsShSpec(name) !== null);
+	if (catalogNames.length > 0) {
+		const names = opts.names.filter(name => !catalogNames.includes(name));
+		await uninstallSkillsShSkills({ ...opts, names: catalogNames });
+		if (names.length > 0) await uninstallSkillPackages({ ...opts, names });
+		return opts.names;
+	}
 	const paths = await getSkillsInstallPaths(opts);
 	const [manifest, lock] = await Promise.all([readSkillsManifest(paths.manifest), readSkillsLock(paths.lock)]);
 	const released: Array<{ id: string; version: string }> = [];
@@ -611,6 +642,23 @@ export function formatInstalledSkills(skills: InstalledSkillInfo[], paint: Skill
 		.join("\n");
 }
 
+/**
+ * Search the client's registry and render the result (`json`: the response
+ * itself). skills.sh answers with its own catalog shape.
+ */
+export async function renderSkillSearch(
+	client: SkillshareClient,
+	opts: { query: string; sort?: SkillSearchSort; json?: boolean },
+	paint: SkillOutputPaint = PLAIN_PAINT,
+): Promise<string> {
+	if (isSkillsShRegistry(client.registryUrl)) {
+		const response = await searchSkillsSh(opts.query, opts.sort, client.registryUrl);
+		return opts.json ? JSON.stringify(response, null, 2) : formatSkillsShSearch(response, paint);
+	}
+	const response = await client.search(opts.query, { sort: opts.sort });
+	return opts.json ? JSON.stringify(response, null, 2) : formatSkillSearch(response, paint);
+}
+
 // ─── CLI entry points (exit codes) ────────────────────────────────────────────
 
 async function confirmScriptsOnTty(request: ScriptApprovalRequest): Promise<boolean> {
@@ -633,10 +681,14 @@ const CLI_HOOKS: SkillInstallHooks = {
 	warn: message => process.stderr.write(`${chalk.yellow("warn")} ${message}\n`),
 };
 
-async function withClient(run: (client: SkillshareClient) => Promise<number>): Promise<number> {
+/** Run `run` with a client for `registry` (default: the `skills.registryUrl` setting). */
+async function withClient(
+	registry: string | undefined,
+	run: (client: SkillshareClient) => Promise<number>,
+): Promise<number> {
 	let client: SkillshareClient | undefined;
 	try {
-		client = await SkillshareClient.create();
+		client = await SkillshareClient.create({ registryUrl: registry });
 		return await run(client);
 	} catch (error) {
 		process.stderr.write(`${chalk.red("error")} ${errorMessage(error)}\n`);
@@ -646,21 +698,37 @@ async function withClient(run: (client: SkillshareClient) => Promise<number>): P
 	}
 }
 
-export function installSkills(opts: { specs: string[]; global: boolean; yes: boolean; cwd: string }): Promise<number> {
-	return withClient(async client => {
+export function installSkills(opts: {
+	specs: string[];
+	global: boolean;
+	yes: boolean;
+	cwd: string;
+	registry?: string;
+}): Promise<number> {
+	return withClient(opts.registry, async client => {
 		const changes = await installSkillPackages(client, opts, CLI_HOOKS);
-		const paths = await getSkillsInstallPaths(opts);
-		process.stdout.write(
-			changes.length > 0
-				? `${formatSkillChanges(changes, ANSI_PAINT)}\n${chalk.dim(`Saved ${paths.manifest}`)}\n`
-				: "Already up to date.\n",
-		);
+		if (changes.length === 0) {
+			process.stdout.write("Already up to date.\n");
+			return 0;
+		}
+		process.stdout.write(`${formatSkillChanges(changes, ANSI_PAINT)}\n`);
+		// skills.sh installs live in `.agents/skills` and leave skills.json alone.
+		if (changes.some(change => change.id.startsWith("@"))) {
+			const paths = await getSkillsInstallPaths(opts);
+			process.stdout.write(`${chalk.dim(`Saved ${paths.manifest}`)}\n`);
+		}
 		return 0;
 	});
 }
 
-export function updateSkills(opts: { names: string[]; global: boolean; cwd: string; yes?: boolean }): Promise<number> {
-	return withClient(async client => {
+export function updateSkills(opts: {
+	names: string[];
+	global: boolean;
+	cwd: string;
+	yes?: boolean;
+	registry?: string;
+}): Promise<number> {
+	return withClient(opts.registry, async client => {
 		const changes = await updateSkillPackages(client, opts, CLI_HOOKS);
 		process.stdout.write(
 			changes.length > 0 ? `${formatSkillChanges(changes, ANSI_PAINT)}\n` : "All skills are up to date.\n",
@@ -680,19 +748,32 @@ export async function uninstallSkills(opts: { names: string[]; global: boolean; 
 	}
 }
 
-export function searchSkills(opts: { query: string; sort: SkillSearchSort; json: boolean }): Promise<number> {
-	return withClient(async client => {
-		const response = await client.search(opts.query, { sort: opts.sort });
-		process.stdout.write(
-			opts.json ? `${JSON.stringify(response, null, 2)}\n` : `${formatSkillSearch(response, ANSI_PAINT)}\n`,
-		);
+export function searchSkills(opts: {
+	query: string;
+	sort: SkillSearchSort;
+	json: boolean;
+	registry?: string;
+}): Promise<number> {
+	return withClient(opts.registry, async client => {
+		process.stdout.write(`${await renderSkillSearch(client, opts, ANSI_PAINT)}\n`);
 		return 0;
 	});
 }
 
-/** `@scope/name` shows the package; `@scope/name@<range|tag|version>` highlights (JSON: returns) that version. */
-export function showSkillInfo(opts: { spec: string; json: boolean }): Promise<number> {
-	return withClient(async client => {
+/**
+ * `@scope/name` shows the package; `@scope/name@<range|tag|version>` highlights (JSON: returns) that version.
+ * `owner/repo@skill` shows a skills.sh skill as its repository has it now.
+ */
+export function showSkillInfo(opts: { spec: string; json: boolean; registry?: string }): Promise<number> {
+	return withClient(opts.registry, async client => {
+		const catalogSpec = parseSkillsShSpec(opts.spec);
+		if (catalogSpec) {
+			const skill = await resolveSkillsShSkill(catalogSpec, CLI_HOOKS.warn);
+			process.stdout.write(
+				`${opts.json ? JSON.stringify(skill, null, 2) : formatSkillsShInfo(skill, ANSI_PAINT)}\n`,
+			);
+			return 0;
+		}
 		const parsed = parseSkillSpec(opts.spec);
 		if (!parsed) throw new Error(`Invalid skill spec "${opts.spec}": expected @scope/name[@version|range|tag]`);
 		const packument = await fetchPackument(client, parsed.scope, parsed.name);

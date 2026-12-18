@@ -12,24 +12,28 @@ import {
 	formatInstalledSkills,
 	formatScriptApproval,
 	formatSkillChanges,
-	formatSkillSearch,
 	installSkillPackages,
 	listInstalledSkills,
+	PLAIN_PAINT,
+	renderSkillSearch,
 	type SkillChange,
 	type SkillInstallHooks,
 	updateSkillPackages,
 } from "../skillshare/installer";
+import { formatInstalledSkillsSh } from "../skillshare/skills-sh";
 import { shortenPath } from "../utils/render-utils";
 import { clearSubmittedText } from "./helpers/draft";
 import { parseSubcommand } from "./helpers/parse";
 import type { SlashCommandSpec } from "./types";
 
 const USAGE = [
-	"Skill registry (skills.omp.sh) commands:",
+	"Skill registry commands (skills.registryUrl; default skills.omp.sh, or https://skills.sh):",
 	"  /skills search <query>                        Search the registry",
-	"  /skills install <@scope/name[@range]>… [-g]   Install into this project (-g: user-global)",
-	"  /skills installed                             List installed registry skills",
-	"  /skills update [@scope/name…] [-g]            Update within the ranges in skills.json",
+	"  /skills install <spec>… [-g]                  Install into this project (-g: user-global)",
+	"  /skills installed                             List installed registry and skills.sh skills",
+	"  /skills update [name…] [-g]                   Update registry skills within their ranges, skills.sh skills to HEAD",
+	"",
+	"A spec is @scope/name[@range] on the registry, or owner/repo@skill for a skills.sh skill (.agents/skills).",
 	"",
 	"Learned (auto-learn managed) skills:",
 	"  /skills learned                               Review learned skills and their provenance",
@@ -92,7 +96,7 @@ function tuiHooks(ctx: InteractiveModeContext): SkillInstallHooks {
 
 async function reportChanges(ctx: InteractiveModeContext, changes: SkillChange[]): Promise<void> {
 	if (changes.length === 0) {
-		ctx.showStatus("Registry skills are already up to date.");
+		ctx.showStatus("Installed skills are already up to date.");
 		return;
 	}
 	await ctx.refreshSkillState();
@@ -106,9 +110,9 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Search, install, and update registry skills; review learned skills",
 		subcommands: subcommands({
 			search: ["Search the skill registry", "<query>"],
-			install: ["Install registry skills", "<@scope/name[@range]>… [--global|-g]"],
-			installed: "List installed registry skills",
-			update: ["Update registry skills within their ranges", "[@scope/name…] [--global|-g]"],
+			install: ["Install registry or skills.sh skills", "<@scope/name[@range] | owner/repo@skill>… [--global|-g]"],
+			installed: "List installed registry and skills.sh skills",
+			update: ["Update installed skills", "[@scope/name | owner/repo@skill…] [--global|-g]"],
 			learned: "Review learned (auto-learn) skills and their provenance",
 			forget: ["Delete a learned skill", "<name>"],
 			help: "Show usage guide",
@@ -126,8 +130,7 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 							ctx.showError("Usage: /skills search <query>");
 							return;
 						}
-						const response = await withClient(client => client.search(rest));
-						ctx.showStatus(formatSkillSearch(response));
+						ctx.showStatus(await withClient(client => renderSkillSearch(client, { query: rest })));
 						return;
 					}
 					case "install": {
@@ -137,7 +140,7 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 							return;
 						}
 						if (targets.names.length === 0) {
-							ctx.showError("Usage: /skills install <@scope/name[@range]>… [--global]");
+							ctx.showError("Usage: /skills install <@scope/name[@range] | owner/repo@skill>… [--global]");
 							return;
 						}
 						ctx.showStatus(`Installing ${targets.names.join(", ")}…`, { dim: true });
@@ -152,7 +155,9 @@ export const BUILTIN_SKILLS_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 						return;
 					}
 					case "installed": {
-						ctx.showStatus(formatInstalledSkills(await listInstalledSkills(cwd)));
+						const registryInstalls = formatInstalledSkills(await listInstalledSkills(cwd));
+						const catalogInstalls = await formatInstalledSkillsSh(cwd, PLAIN_PAINT);
+						ctx.showStatus(catalogInstalls ? `${registryInstalls}\n${catalogInstalls}` : registryInstalls);
 						return;
 					}
 					case "update": {

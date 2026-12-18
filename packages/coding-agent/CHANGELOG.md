@@ -6,6 +6,7 @@
 
 - Windows terminal sessions can opt into idle hibernation with `OMP_HIBERNATE_MS`. Typing or an incoming peer message wakes the same conversation with its live Python and JavaScript eval workers.
 - Terminal extensions can color the used portion of the embedded context gauge by category without adding a row to the prompt.
+- `omp skill` and `/skills` work with skills.sh. Set `skills.registryUrl` to `https://skills.sh` (or pass `--registry https://skills.sh`) to search its catalog, and install, inspect, update or uninstall its skills with `owner/repo@skill`. They land in `.agents/skills` (`-g`: `~/.agents/skills`) and update to the repository's latest commit.
 - `/review` now accounts for every reported concern and withholds approval on missing evidence. Use `--scoped` for named fixes, `--full` for a focused whole-change review, and `--previous <sha>` to check corrections against an earlier revision.
 - `/review` now assigns reviewers by risk, checks linked requirements, and challenges major findings. Use `--quick` or `--deep` to set depth and `--verify` to request targeted tests. GitLab reviews use the MR's exact revision for dependency context when available.
 - Tab in `/review` suggests `--quick`, `--deep`, and `--verify` without duplicating or conflicting with flags on either side of the cursor.
@@ -26,6 +27,7 @@
 
 ### Fixed
 
+- `omp skill search`, `install`, `update` and `info` now honor `--registry` instead of always using `skills.registryUrl`.
 - Creating a TypeScript file no longer stops language server results in projects using TypeScript 5.5 or older.
 - Automatic session title changes now refresh the icon and short code instead of keeping the original topic. Manually named sessions stay unchanged.
 - Enter submits `/review #123` and `/annotate code-review #123` without replacing the PR number with a GitHub link.

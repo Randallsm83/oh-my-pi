@@ -3,7 +3,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { replaceTabs, truncateToWidth } from "../../../../utils/text-width";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../../../utils/render-utils";
-import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, withTimeout } from "@oh-my-pi/pi-utils";
 import type { AutocompleteItem } from "../../../../autocomplete/autocomplete";
 import { findScopedSettings } from "../../../../config/settings";
 import type {
@@ -23,6 +23,7 @@ import { listDirectChildRepos } from "../../../../utils/active-repo-context";
 import { parseCommandArgs } from "../../../../utils/command-args";
 import { github } from "../../../../utils/github";
 import { gitlab } from "../../../../utils/gitlab";
+import { MAX_REVIEW_EXCERPTS, readReviewEvidence } from "./evidence";
 import { buildReviewPrompt, type ReviewOptions } from "./prompt";
 import {
 	createResolvedReviewTarget,
@@ -196,6 +197,7 @@ class ReviewArgumentError extends Error {}
  */
 async function parseReviewArguments(rest: string[], sessionCwd: string) {
 	const options: ReviewOptions = { depth: "auto", verify: false };
+	const pins: string[] = [];
 	let literal = false;
 	// Only consume options at argument boundaries. Mentioning --verify in prose must not opt in.
 	function consumeOptions() {
@@ -209,6 +211,16 @@ async function parseReviewArguments(rest: string[], sessionCwd: string) {
 					throw new ReviewArgumentError("Choose either --scoped or --full, not both.");
 				}
 				options.scoped = scoped;
+			} else if (arg === "--evidence" || arg?.startsWith("--evidence=")) {
+				const spec = rest[1];
+				if (arg !== "--evidence" || !spec || spec.startsWith("--")) {
+					throw new ReviewArgumentError("--evidence requires <repo>@<full-sha>:<file>:<first>-<last>.");
+				}
+				if (pins.length === MAX_REVIEW_EXCERPTS) {
+					throw new ReviewArgumentError(`At most ${MAX_REVIEW_EXCERPTS} --evidence ranges are allowed.`);
+				}
+				pins.push(spec);
+				rest.shift();
 			} else if (arg === "--previous") {
 				const sha = rest[1]?.toLowerCase();
 				if (!sha || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha)) {
@@ -267,12 +279,32 @@ async function parseReviewArguments(rest: string[], sessionCwd: string) {
 			break;
 		}
 	}
-	return { cwd, prRef, shorthand, literal, options };
+	return { cwd, prRef, shorthand, literal, options, pins };
 }
 
-export async function resolveReviewRequest(args: string[], sessionCwd: string): Promise<ReviewRequest> {
+export async function resolveReviewRequest(
+	args: string[],
+	sessionCwd: string,
+	signal?: AbortSignal,
+): Promise<ReviewRequest> {
 	const rest = [...args];
-	const { cwd, prRef, shorthand, options } = await parseReviewArguments(rest, sessionCwd);
+	const { cwd, prRef, shorthand, options, pins } = await parseReviewArguments(rest, sessionCwd);
+	// Completion parses the same flags but must never open a dependency.
+	if (pins.length) {
+		signal?.throwIfAborted();
+		const lookup = new AbortController();
+		const readSignal = signal ? AbortSignal.any([signal, lookup.signal]) : lookup.signal;
+		try {
+			options.evidence = await withTimeout(
+				readReviewEvidence(pins, sessionCwd, readSignal),
+				5_000,
+				"--evidence lookup timed out",
+				signal,
+			);
+		} finally {
+			lookup.abort();
+		}
+	}
 	const extraInstructions = rest.join(" ");
 	if (extraInstructions.trim()) options.scoped ??= true;
 	const request = { cwd, prRef, extraInstructions, ...options };
@@ -694,7 +726,7 @@ function reviewError(ctx: ReviewContext, message: string): undefined {
 export async function dispatchReview(
 	ctx: ReviewContext,
 	target: ResolvedReviewTarget,
-	{ depth, verify, previous, scoped }: ReviewOptions,
+	{ depth, verify, previous, scoped, evidence }: ReviewOptions,
 	focus?: string,
 	cwd = ctx.sessionManager?.getCwd?.() || ctx.cwd,
 ): Promise<void> {
@@ -710,7 +742,7 @@ export async function dispatchReview(
 		}
 	}
 	ctx.signal?.throwIfAborted();
-	const options = { depth, verify, previous, scoped: scoped ?? Boolean(focus?.trim()) };
+	const options = { depth, verify, previous, evidence, scoped: scoped ?? Boolean(focus?.trim()) };
 	await ctx.runReview({ target, options, focus, previous: comparison });
 }
 
@@ -729,12 +761,13 @@ const REVIEW_FLAGS = [
 	{ label: "--scoped", description: "Limit conclusions to the requested scope" },
 	{ label: "--full", description: "Review the entire change even with focus text" },
 	{ label: "--previous", description: "Compare against a previous head (full commit SHA)" },
+	{ label: "--evidence", description: "Attach local dependency lines: <repo>@<full-sha>:<file>:<first>-<last>" },
 ];
 
 export class ReviewCommand implements CustomCommand {
 	name = "review";
 	description =
-		"Review changes [--quick | --deep] [--verify] [--scoped | --full] [--previous SHA] [dir] [PR | MR | #N | !N] [focus]";
+		"Review changes [--quick | --deep] [--verify] [--scoped | --full] [--previous SHA] [--evidence repo@SHA:file:start-end] [dir] [PR | MR | #N | !N] [focus]";
 
 	constructor(private readonly api: CustomCommandAPI) {}
 
@@ -769,10 +802,11 @@ export class ReviewCommand implements CustomCommand {
 			if (label === "--verify") return !verify;
 			if (label === "--scoped" || label === "--full") return scoped === undefined;
 			if (label === "--previous") return !previous;
+			if (label === "--evidence") return parsed.pins.length < MAX_REVIEW_EXCERPTS;
 			return depth === "auto";
 		}).map(flag => ({
 			...flag,
-			value: before + flag.label + (flag.label === "--previous" ? " " : space),
+			value: before + flag.label + (flag.label === "--previous" || flag.label === "--evidence" ? " " : space),
 			requireSelectionOnEnter: !word || word === "--",
 		}));
 		return matches.length ? matches : null;
@@ -784,7 +818,7 @@ export class ReviewCommand implements CustomCommand {
 		let target: ResolvedReviewTarget | undefined;
 		let cwd: string;
 		try {
-			request = await resolveReviewRequest(args, sessionCwd);
+			request = await resolveReviewRequest(args, sessionCwd, ctx.signal);
 			cwd = request.cwd;
 			if (request.prRef) {
 				target = await fetchPrReviewTarget(cwd, request.prRef);

@@ -187,7 +187,7 @@ describe("ReviewCommand", () => {
 		const project = spyOn(glab, "resolveDefaultGitlabProjectMemoized").mockRejectedValue(new Error("offline"));
 		const labels = async (prefix: string) =>
 			(await review.getArgumentCompletions(prefix, tmpDir))?.map(item => item.label) ?? [];
-		const scope = ["--scoped", "--full", "--previous"];
+		const scope = ["--scoped", "--full", "--previous", "--evidence"];
 		expect(await labels("")).toEqual(["--quick", "--deep", "--verify", ...scope]);
 		expect(await labels("--d")).toEqual(["--deep"]);
 		expect(await labels("--quick ")).toEqual(["--verify", ...scope]);
@@ -201,7 +201,9 @@ describe("ReviewCommand", () => {
 		expect(repo).not.toHaveBeenCalled();
 		expect(project).not.toHaveBeenCalled();
 		expect(await labels("--verify --quick ")).toEqual(scope);
-		expect(await labels(`--verify --quick --full --previous ${"a".repeat(40)} `)).toEqual([]);
+		expect(await labels(`--verify --quick --full --previous ${"a".repeat(40)} `)).toEqual(["--evidence"]);
+		expect(await labels("--evidence ")).toEqual([]);
+		expect(await labels(`--evidence ./unavailable@${"a".repeat(40)}:a.ts:1-2 --e`)).toEqual(["--evidence"]);
 		expect(await labels("--deep --q")).toEqual([]);
 		expect(await labels("--quick --deep ")).toEqual([]);
 		expect(await labels("mr://invalid --")).toEqual([]);
@@ -279,7 +281,14 @@ describe("ReviewCommand", () => {
 			const result = await provider.getSuggestions([prefix + suffix], 0, prefix.length);
 			return result?.items.map(item => item.label) ?? [];
 		};
-		expect(await flags("/review ", "#7 --verify")).toEqual(["--quick", "--deep", "--scoped", "--full", "--previous"]);
+		expect(await flags("/review ", "#7 --verify")).toEqual([
+			"--quick",
+			"--deep",
+			"--scoped",
+			"--full",
+			"--previous",
+			"--evidence",
+		]);
 		expect(await flags("/review --f", " #7 --scoped")).toEqual([]);
 		expect(await flags("/review --s", " #7 --full")).toEqual([]);
 		expect(await flags("/review --p", ` #7 --previous ${"a".repeat(40)}`)).toEqual([]);
@@ -292,6 +301,7 @@ describe("ReviewCommand", () => {
 			"--scoped",
 			"--full",
 			"--previous",
+			"--evidence",
 		]);
 	});
 

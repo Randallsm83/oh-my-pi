@@ -189,6 +189,8 @@ export interface StructuredSubagentRequest {
 	enableIrc?: boolean;
 	/** `0` disables executor wall-clock timeout. Undefined inherits settings. */
 	maxRuntimeMs?: number;
+	softRequestCeiling?: number;
+	checkpointByRequest?: number;
 	/** Kernel-defined tools explicitly exposed to this child. */
 	customTools?: CustomTool[];
 	/** Workpool items accepted by the child yield tool during this turn. */
@@ -809,6 +811,8 @@ function buildExecutorOptions(
 		enableLsp: policy.enableLsp,
 		enableIrc: policy.enableIrc,
 		maxRuntimeMs: request.maxRuntimeMs,
+		softRequestCeiling: request.softRequestCeiling,
+		checkpointByRequest: request.checkpointByRequest,
 		restrictToolNames,
 		// The opt-in belongs to a restricted parent; plan mode restricting an
 		// unrestricted parent's child does not admit extension tools.

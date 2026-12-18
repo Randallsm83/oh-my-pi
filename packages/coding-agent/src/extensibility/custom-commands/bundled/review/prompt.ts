@@ -3,6 +3,7 @@ import annotationsTemplate from "./prompts/annotations.md" with { type: "text" }
 import reviewRequestTemplate from "../../../../prompts/review-request.md" with { type: "text" };
 import type { CodeReviewAnnotation } from "../annotate/annotation-types";
 import { getReviewDiffPreview, planReview, type ReviewDepth, type ReviewDiffSnapshot } from "./diff";
+import type { ReviewExcerpt } from "./evidence";
 import type { ResolvedReviewTarget } from "./target";
 
 const LARGE_DIFF_CHARACTER_LIMIT = 50_000;
@@ -14,6 +15,7 @@ export interface ReviewOptions {
 	/** Explicit focus is scoped unless the operator also requests a full comparison. */
 	scoped?: boolean;
 	previous?: string;
+	evidence?: ReviewExcerpt[];
 }
 
 export interface FormatCodeReviewAnnotationsOptions {
@@ -127,7 +129,7 @@ export function assertReviewablePatchSize(target: ResolvedReviewTarget): void {
 export function buildReviewPrompt(
 	source: ResolvedReviewTarget | { kind: "headless" | "custom"; repository?: string },
 	additionalInstructions?: string,
-	{ depth, verify, scoped }: ReviewOptions = { depth: "auto", verify: false },
+	{ depth, verify, scoped, evidence }: ReviewOptions = { depth: "auto", verify: false },
 	evidenceOnly = false,
 ): string {
 	const target = "snapshot" in source ? source : undefined;
@@ -137,6 +139,7 @@ export function buildReviewPrompt(
 		repository: source.repository,
 		depth: depth === "auto" ? "Automatic" : depth === "quick" ? "Quick" : "Deep",
 		evidenceOnly,
+		evidence,
 		scoped: scoped ?? Boolean(additionalInstructions?.trim()),
 		agentCount: plan?.assignments.length,
 		assignments: plan?.assignments,

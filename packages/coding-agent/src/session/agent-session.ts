@@ -197,8 +197,9 @@ import { WorkPoolRegistry } from "../task/workpool";
 import { type BashResult, drainAbortedShells, releaseShellSessions } from "../exec/bash-executor";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
+import { ANNOTATE_CODE_REVIEW } from "../extensibility/custom-commands/bundled/annotate/command";
 import { INSUFFICIENT_EVIDENCE } from "../extensibility/custom-commands/bundled/review/ledger";
-import { runReview } from "../extensibility/custom-commands/bundled/review/run";
+import { REVIEW_TIMEOUT_MS, runReview } from "../extensibility/custom-commands/bundled/review/run";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { MCPLoadResult } from "../mcp";
 import type {
@@ -12039,9 +12040,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const generation = this.#sessionGeneration;
 		let reviewing = loaded.source === "bundled" && commandName === "review";
 		let report: string | undefined;
+		let preparation: { deadline: number; admitted: PromiseWithResolvers<void> } | undefined;
 		if (reviewing || (loaded.source === "bundled" && commandName === "annotate")) {
 			ctx.runReview = async plan => {
 				reviewing = true;
+				if (!this.#commandAbortControllers.has(controller)) return;
 				if (controller.signal.aborted || this.#isDisposed || generation !== this.#sessionGeneration) return;
 				const runtime = this.#evalToolSession;
 				if (options?.synthetic || options?.attribution === "agent") throw new Error("Review requires user input.");
@@ -12053,7 +12056,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const epoch = this.#beginInFlight();
 				try {
 					options?.onPromptAdmitted?.();
-					report = await runReview(runtime, plan, controller.signal);
+					preparation?.admitted.resolve();
+					report = await runReview(runtime, plan, controller.signal, preparation?.deadline);
 				} finally {
 					if (this.#reviewAbortController === controller) this.#reviewAbortController = undefined;
 					this.#endInFlight(epoch);
@@ -12063,10 +12067,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		try {
 			const args = parseCommandArgs(argsString);
-			if (loaded.source === "bundled" && commandName === "annotate" && args[0] === "code-review") reviewing = true;
+			if (loaded.source === "bundled" && commandName === "annotate" && ANNOTATE_CODE_REVIEW.test(argsString)) {
+				reviewing = true;
+			}
+			// Reject before parsing references that could open another checkout.
+			if (reviewing && (options?.synthetic || options?.attribution === "agent")) {
+				throw new Error("Review requires user input.");
+			}
+			if (reviewing && !ctx.hasUI) {
+				const now = Date.now();
+				const deadline = Math.min(now + REVIEW_TIMEOUT_MS, options?.reviewDeadline ?? Infinity);
+				if (deadline <= now) throw new Error("Review deadline reached");
+				preparation = { deadline, admitted: Promise.withResolvers<void>() };
+			}
 			// Commands that consult findScopedSettings, including /review, must see this
 			// session's cache kill switch instead of the default enabled cache.
-			const result = await withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
+			const execution = withActiveSettings(this.settings, () => loaded.command.execute(args, ctx, argsString));
+			if (preparation) {
+				// Once admitted, the runner owns the deadline and must deliver any partial findings.
+				await withTimeout(
+					Promise.race([execution, preparation.admitted.promise]),
+					Math.max(0, preparation.deadline - Date.now()),
+					"Review deadline reached",
+					controller.signal,
+				);
+			}
+			const result = await execution;
 			// If result is a string, it's a prompt to send to LLM
 			// If void/undefined, command handled everything
 			if (!reviewing) return result ?? "";

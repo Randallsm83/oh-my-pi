@@ -524,6 +524,8 @@ export interface PromptOptions {
 	 * drivers disable it so an assignment is always delivered to the model.
 	 */
 	runCommands?: boolean;
+	/** Absolute deadline (epoch ms) for a native review, including time already spent preparing the prompt. */
+	reviewDeadline?: number;
 	/**
 	 * Reject with `PromptDroppedError` when `prompt()` or `promptCustomMessage()`
 	 * drops the prompt before reaching the agent (default: false).

@@ -7,6 +7,7 @@
 - Windows terminal sessions can opt into idle hibernation with `OMP_HIBERNATE_MS`. Typing or an incoming peer message wakes the same conversation with its live Python and JavaScript eval workers.
 - Terminal extensions can color the used portion of the embedded context gauge by category without adding a row to the prompt.
 - `/review` now accounts for every reported concern and withholds approval on missing evidence. Use `--scoped` for named fixes, `--full` for a focused whole-change review, and `--previous <sha>` to check corrections against an earlier revision.
+- `/review` and `/annotate code-review` accept `--evidence <repo>@<full-sha>:<file>:<first>-<last>` to share selected lines from a local dependency at an exact commit.
 - `/review` now assigns reviewers by risk, checks linked requirements, and challenges major findings. Use `--quick` or `--deep` to set depth and `--verify` to request targeted tests. GitLab reviews use the MR's exact revision for dependency context when available.
 - Tab in `/review` suggests `--quick`, `--deep`, and `--verify` without duplicating or conflicting with flags on either side of the cursor.
 - Tab now completes nested slash commands, flags, and local targets such as tools, sessions, models, and Git refs. `/annotate code-review` offers the same flags as `/review`.
@@ -18,6 +19,8 @@
 
 ### Changed
 
+- `/review` runs independent checks alongside primary reviewers, requires early evidence, and limits reviewer work to five minutes total. Reviewers can use spare time to recover from provider retries. Reports group missing checks by observation ID, keep partial findings if a reviewer stalls, and link the full evidence in saved sessions.
+- `/review` keeps a challenger's confirmed or refuted decision that lists an unverified premise as unresolved, with its evidence and linked duplicates, instead of discarding it. The report names it once.
 - Open sessions resume saving across compatible daemon restarts. Automatic upgrades wait for busy tools, project moves and writers that cannot reconnect.
 - Shared language servers now stay available for reuse for one minute instead of five after their last client disconnects.
 - Concurrent sessions using `typescript-language-server` with the same workspace and settings share one language server. Each session keeps its own text for files it has open; a file only another session has open is read from that session's copy rather than from disk.

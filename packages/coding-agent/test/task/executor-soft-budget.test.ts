@@ -13,6 +13,7 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-queue";
 import {
 	attachIrcWakeTurnMonitor,
 	buildBudgetNotice,
@@ -213,38 +214,107 @@ describe("runSubprocess soft request budget", () => {
 		return { frames, registry, nextTerminal };
 	}
 
-	it("a budget stop drives one forced final yield and finishes as a normal completion", async () => {
-		const id = "BudgetScout";
-		let abortsAtReminder: number | undefined;
-		const fake = scoutSession((handle, index) => {
-			if (index === 1) {
-				// Free-running exploration: budget 2 → stop threshold 3.
-				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
-				return;
-			}
-			// The forced wrap-up reminder: answer it with a terminal yield.
-			abortsAtReminder = handle.aborts;
-			handle.say(yieldCall("tool-forced-yield", { data: { report: "partial findings" } }));
-			handle.emit(yieldEnd({ report: "partial findings" }, { id: "tool-forced-yield" }));
-		});
-		const parentSessionFile = `${tempDir.path()}/parent.jsonl`;
+	it.each([1, 2, 3, 4, null, "retry", "rejected"])(
+		"requires early evidence without discarding later results (checkpoint: %s)",
+		async checkpoint => {
+			const at = typeof checkpoint === "string" ? 3 : checkpoint;
+			const queue = new ToolChoiceQueue();
+			const choices: unknown[] = [];
+			const terminal = { findings: ["final evidence"] };
+			const fake = scoutSession(handle => {
+				for (let request = 1; request <= 4; request++) {
+					choices.push(queue.nextToolChoice());
+					if (checkpoint === "retry" && request === 3) {
+						const interrupted = { ...yieldCall("interrupted", {}), stopReason: "error" };
+						handle.say(interrupted);
+						queue.reject("error");
+						handle.emit({ type: "turn_end", message: interrupted });
+						choices.push(queue.nextToolChoice());
+					}
+					if (request === at) {
+						const type = ["findings"];
+						handle.say(yieldCall("checkpoint", { type, data: "early evidence" }));
+						handle.emit(yieldEnd("early evidence", { id: "checkpoint", type }));
+					} else if ((request === 3 && at === 4) || (request === 2 && checkpoint === "rejected")) {
+						handle.say(yieldCall("invalid", { type: ["findings"], data: [] }));
+						handle.emit(yieldEnd([], { id: "invalid", type: ["findings"], isError: true }));
+					} else handle.say(assistantText("inspecting"));
+					queue.resolve();
+					handle.emit({ type: "turn_end", message: handle.session.getLastAssistantMessage() });
+				}
+				handle.say(yieldCall("final", { data: terminal }));
+				handle.emit(yieldEnd(terminal, { id: "final" }));
+			});
+			Object.assign(fake.session, { toolChoiceQueue: queue });
+			const result = await runScout("Checkpoint", fake, {
+				outputSchema: { type: "object", properties: { findings: { type: "array", items: { type: "string" } } } },
+				outputSchemaMode: "strict",
+				settings: Settings.isolated({ "task.softRequestBudget": 8 }),
+				checkpointByRequest: 3,
+			});
+			const forced = at === 1 || at === 2 ? undefined : { type: "tool", name: "yield" };
+			expect(choices).toEqual(
+				checkpoint === "retry"
+					? [undefined, undefined, forced, forced, undefined]
+					: [undefined, undefined, forced, undefined],
+			);
+			expect(JSON.parse(result.output)).toEqual(terminal);
+			expect(result.extractedToolData?.yield).toMatchObject(
+				at === null ? [{ data: terminal }] : [{ type: ["findings"], data: "early evidence" }, { data: terminal }],
+			);
+			if (at === null || at === 4) {
+				expect(result.exitCode).toBe(1);
+				expect(result.error).toContain("Missing incremental yield by request 3");
+			} else expect(result.exitCode).toBe(0);
+		},
+	);
 
-		const result = await runScout(id, fake, { sessionFile: parentSessionFile, outputSchema: {} });
+	it.each([
+		{ configured: 2, ceiling: 8 },
+		{ configured: 8, ceiling: 2 },
+	])(
+		"forces one final yield at the lower of the configured and per-run budgets: %o",
+		async ({ configured, ceiling }) => {
+			const id = "BudgetScout";
+			let abortsAtReminder: number | undefined;
+			const fake = scoutSession((handle, index) => {
+				if (index === 1) {
+					// Free-running exploration: budget 2 → stop threshold 3.
+					for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
+					return;
+				}
+				// The forced wrap-up reminder: answer it with a terminal yield.
+				abortsAtReminder = handle.aborts;
+				handle.say(yieldCall("tool-forced-yield", { data: { report: "partial findings" } }));
+				handle.emit(yieldEnd({ report: "partial findings" }, { id: "tool-forced-yield" }));
+			});
+			const parentSessionFile = `${tempDir.path()}/parent.jsonl`;
 
-		// One abort stops the free-running turn before the reminder; the later one is the post-yield terminate.
-		expect(abortsAtReminder).toBe(1);
-		expect(fake.prompts).toHaveLength(2);
-		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, toolChoice: { type: "tool", name: "yield" } });
-		expect(fake.sentUserMessages).toContainEqual({
-			content: buildBudgetNotice(2, 2),
-			options: { deliverAs: "steer", attribution: "agent" },
-		});
-		expect(spawned?.sessionManager?.getHeader()?.parentSession).toBe(parentSessionFile);
-		expect(result).toMatchObject({ aborted: false, exitCode: 0 });
-		expect(result.abortReason).toBeUndefined();
-		expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
-		expectAdoptedIdle(id, fake);
-	});
+			const result = await runScout(id, fake, {
+				sessionFile: parentSessionFile,
+				outputSchema: {},
+				settings: Settings.isolated({ "task.softRequestBudget": configured }),
+				softRequestCeiling: ceiling,
+			});
+
+			// One abort stops the free-running turn before the reminder; the later one is the post-yield terminate.
+			expect(abortsAtReminder).toBe(1);
+			expect(fake.prompts).toHaveLength(2);
+			expect(fake.prompts[1]?.options).toMatchObject({
+				synthetic: true,
+				toolChoice: { type: "tool", name: "yield" },
+			});
+			expect(fake.sentUserMessages).toContainEqual({
+				content: buildBudgetNotice(2, 2),
+				options: { deliverAs: "steer", attribution: "agent" },
+			});
+			expect(spawned?.sessionManager?.getHeader()?.parentSession).toBe(parentSessionFile);
+			expect(result).toMatchObject({ aborted: false, exitCode: 0 });
+			expect(result.abortReason).toBeUndefined();
+			expect(JSON.parse(result.output)).toEqual({ report: "partial findings" });
+			expectAdoptedIdle(id, fake);
+		},
+	);
 
 	it.each([
 		[true, "numbered `key`", "Terminal `yield` only"],

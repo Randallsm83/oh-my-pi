@@ -644,6 +644,7 @@ async function runPrintModeCore(
 				images,
 				audios,
 				commandStart,
+				...(options.deadline !== undefined && { reviewDeadline: options.deadline }),
 				onPromptAdmitted: () => {
 					if (session.isReviewRunning) {
 						admittedAgentTurn = false;

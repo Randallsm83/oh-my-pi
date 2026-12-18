@@ -1,5 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
-import { errorMessage, isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { errorMessage, isRecord, logger, prompt, spillUrl, withTimeout } from "@oh-my-pi/pi-utils";
 import assignmentTemplate from "../../../../prompts/review-assignment.md" with { type: "text" };
 import { mapWithConcurrencyLimitAllSettled } from "../../../../task/parallel";
 import { cfgTaskMaxConcurrency, cfgTaskMaxRuntimeMs } from "../../../../task/settings";
@@ -45,8 +45,29 @@ interface ReviewSeat {
 	assignment: string;
 	context: string;
 	schema: unknown;
+	signal: AbortSignal;
+	maxRuntimeMs: number;
+	onProgress: (data: Submission["extractedToolData"], retry?: { startedAtMs: number; delayMs: number }) => void;
 }
-export type ReviewDispatch = (seat: ReviewSeat) => Promise<Submission & { receipts?: VerificationReceipts }>;
+type SeatResult = Submission & { receipts?: VerificationReceipts };
+export type ReviewDispatch = (seat: ReviewSeat) => Promise<SeatResult>;
+
+interface ReviewLimits {
+	deadline?: number;
+	maxRuntimeMs?: number;
+	save?: (text: string) => Promise<string>;
+}
+
+export const REVIEW_TIMEOUT_MS = 300_000;
+const REVIEW_SEAT_MS = 135_000;
+const RETRY_HEADROOM_MS = 15_000;
+const SEAT_MS: Record<Role, number> = {
+	context: 30_000,
+	review: REVIEW_SEAT_MS,
+	omission: REVIEW_SEAT_MS,
+	verify: 60_000,
+	challenge: 90_000,
+};
 
 function strictData(result: Submission): unknown {
 	const output = result.structuredOutput;
@@ -135,16 +156,20 @@ export async function executeReview(
 	dispatch: ReviewDispatch,
 	concurrency: number,
 	signal?: AbortSignal,
+	limits: ReviewLimits = {},
 ): Promise<string> {
 	const { options, focus, previous } = run;
 	const scoped = options.scoped ?? Boolean(focus?.trim());
+	const start = Date.now();
+	const deadline = Math.min(start + REVIEW_TIMEOUT_MS, limits.deadline ?? Infinity);
 	async function assess(
 		target: ResolvedReviewTarget,
 		limited: boolean,
+		passDeadline: number,
 		corrections?: ReviewLedger,
 	): Promise<ReviewLedger> {
 		const { snapshot, mr, prDiffUrl } = target;
-		const { assignments, omission } = planReview(snapshot, options.depth);
+		const { assignments, omission, shardEnds = [] } = planReview(snapshot, options.depth);
 		const auditIndex = assignments.indexOf(REGRESSION_LENS);
 		const [auditLens] = omission && auditIndex >= 0 ? assignments.splice(auditIndex, 1) : [];
 		const revision = mr ?? target.local;
@@ -167,16 +192,89 @@ export async function executeReview(
 		if (unpinned) ledger.gap("Remote revision unavailable; supplied evidence only.");
 		let context = buildReviewPrompt(target, focus, { ...options, scoped: limited }, true);
 		const changeUrl = prDiffUrl?.replace(/\/diff$/, "");
-		async function request(role: Role, name: string, lens?: string, records?: unknown) {
+		const verify = options.verify && !unpinned && target.kind !== "patch" && (target.kind !== "pr" || mr);
+		const singleWave = concurrency <= 0 || concurrency >= assignments.length + Number(omission);
+		const retryDeadline = passDeadline - SEAT_MS.challenge - (verify ? SEAT_MS.verify : 0);
+		async function request(
+			role: Role,
+			name: string,
+			lens?: string,
+			records?: unknown,
+			files?: number[],
+		): Promise<SeatResult> {
 			if (signal?.aborted) throw new Error("Review cancelled");
+			const now = Date.now();
+			const remaining = passDeadline - now;
+			if (remaining <= 0) throw new Error("Review deadline reached");
+			// Give the worker a hard stop that can accommodate backoff, but only the host grants retry time.
+			const canBorrow = singleWave && (role === "review" || role === "omission");
+			const maxRuntimeMs = Math.min(
+				remaining,
+				canBorrow ? Math.max(SEAT_MS[role], retryDeadline - now) : SEAT_MS[role],
+				limits.maxRuntimeMs && limits.maxRuntimeMs > 0 ? limits.maxRuntimeMs : Infinity,
+			);
+			let expiresAt = now + Math.min(maxRuntimeMs, SEAT_MS[role]);
+			let lastRetryAt = -1;
 			const assignment = prompt.render(assignmentTemplate, {
 				role,
 				lens,
+				files: files?.join(", "),
+				seconds: Math.ceil((expiresAt - now) / 1000),
+				local: target.kind !== "pr" && target.kind !== "patch",
 				changeUrl,
 				scoped: limited,
 				records: records && JSON.stringify(records),
 			});
-			return dispatch({ role, name, assignment, context, schema: schemas[role] });
+			const controller = new AbortController();
+			const seatSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+			let extractedToolData: Submission["extractedToolData"];
+			const timeout = new Error(expiresAt === passDeadline ? "Review deadline reached" : `${name} timed out`);
+			try {
+				const work = dispatch({
+					role,
+					name,
+					assignment,
+					context,
+					schema: schemas[role],
+					signal: seatSignal,
+					maxRuntimeMs,
+					onProgress: (data, retry) => {
+						if (data?.yield) extractedToolData = data;
+						// A retry snapshot can appear in many progress updates. Credit its delay only once.
+						if (
+							canBorrow &&
+							retry &&
+							retry.startedAtMs > lastRetryAt &&
+							retry.delayMs > 0 &&
+							Date.now() < expiresAt
+						) {
+							// Leave room to resume once, never more than the wait or the remaining discovery budget.
+							const headroom = lastRetryAt < 0 ? Math.min(retry.delayMs, RETRY_HEADROOM_MS) : 0;
+							lastRetryAt = retry.startedAtMs;
+							expiresAt = Math.min(now + maxRuntimeMs, expiresAt + retry.delayMs + headroom);
+						}
+					},
+				});
+				// Include admission and teardown, even if a provider never acknowledges abort.
+				let result: SeatResult;
+				for (;;) {
+					const until = expiresAt;
+					try {
+						result = await withTimeout(work, Math.max(0, until - Date.now()), timeout, signal);
+						break;
+					} catch (error) {
+						// Keep waiting on the same dispatch only if a retry moved its deadline.
+						if (error !== timeout || until === expiresAt || Date.now() >= expiresAt) throw error;
+					}
+				}
+				const submission =
+					extractedToolData && !result.extractedToolData?.yield ? { ...result, extractedToolData } : result;
+				if (Date.now() < expiresAt) return submission;
+				return { ...submission, exitCode: 1, error: timeout.message };
+			} catch (error) {
+				controller.abort(error);
+				return { exitCode: 1, truncated: false, error: errorMessage(error), extractedToolData };
+			}
 		}
 		if (changeUrl && !unpinned) {
 			try {
@@ -207,32 +305,32 @@ export async function executeReview(
 				ledger.gap(`Requirements: ${errorMessage(error)}`);
 			}
 		}
+		type Inspection = { role: "review" | "omission"; name: string; lens: string | undefined; files: number[] };
+		const seats = assignments.map((lens, index): Inspection => ({
+			role: "review",
+			name: `Review${index + 1}`,
+			lens,
+			files: [],
+		}));
+		let shard = 0;
+		for (const [index, file] of snapshot.files.entries()) {
+			if (shard < shardEnds.length - 1 && file.diffIndex > shardEnds[shard]!) shard++;
+			const owner = shardEnds.length ? seats.length - shardEnds.length + shard : index % seats.length;
+			seats[owner]!.files.push(file.diffIndex);
+		}
+		if (omission) seats.splice(1, 0, { role: "omission", name: "Omission", lens: auditLens, files: [] });
 		const wave = await mapWithConcurrencyLimitAllSettled(
-			assignments,
+			seats,
 			concurrency,
-			(lens, index) => request("review", `Review${index + 1}`, lens),
+			({ role, name, lens, files }) => request(role, name, lens, undefined, files),
 			signal,
 		);
 		for (const [index, item] of wave.results.entries()) {
-			const name = `Review${index + 1}`;
-			if (item?.status === "fulfilled") ledger.collect(name, item.value, "review");
+			const { name, role } = seats[index]!;
+			if (item?.status === "fulfilled") ledger.collect(name, item.value, role);
 			else ledger.gap(`${name}: ${item ? errorMessage(item.reason) : "not run"}`);
 		}
-		if (omission) {
-			const inventory = ledger.coverage.map(({ file, path, before, after, consumers }) => ({
-				file,
-				path,
-				before,
-				after,
-				consumers,
-			}));
-			try {
-				ledger.collect("Omission", await request("omission", "Omission", auditLens, inventory), "omission");
-			} catch (error) {
-				ledger.gap(`Omission: ${errorMessage(error)}`);
-			}
-		}
-		if (options.verify && !unpinned && target.kind !== "patch" && (target.kind !== "pr" || mr)) {
+		if (verify) {
 			try {
 				const result = await request("verify", "ReviewVerification");
 				const data = strictData(result);
@@ -251,7 +349,11 @@ export async function executeReview(
 		const observations = ledger.observations;
 		if (observations.length) {
 			try {
-				ledger.collect("Challenge", await request("challenge", "Challenge", undefined, observations), "challenge");
+				const unresolvedPaths = ledger.coverage
+					.filter(row => row.status === "unresolved")
+					.map(({ file, path, evidence }) => ({ file, path, evidence }));
+				const result = await request("challenge", "Challenge", undefined, { observations, unresolvedPaths });
+				ledger.collect("Challenge", result, "challenge");
 			} catch (error) {
 				ledger.gap(`Challenge: ${errorMessage(error)}`);
 			}
@@ -259,16 +361,45 @@ export async function executeReview(
 		if (signal?.aborted) ledger.gap("Review cancelled");
 		return ledger;
 	}
-	const corrections = previous ? await assess(previous, true) : undefined;
-	if (corrections && scoped) return corrections.render();
-	const full = await assess(run.target, scoped, corrections);
-	return corrections ? `${full.render()}\n\n### Correction check\n${corrections.render()}` : full.render();
+	const correctionDeadline = scoped ? deadline : start + Math.floor((deadline - start) / 3);
+	const corrections = previous ? await assess(previous, true, correctionDeadline) : undefined;
+	const full = corrections && scoped ? corrections : await assess(run.target, scoped, deadline, corrections);
+	function render(compact: boolean): string {
+		let report = full.render(compact);
+		if (options.evidence?.length) {
+			report += `\n\n### Supplied dependency sources\n${options.evidence.map(row => `- \`${row.citation}\``).join("\n")}`;
+		}
+		return corrections && corrections !== full
+			? `${report}\n\n### Correction check\n${corrections.render(compact)}`
+			: report;
+	}
+	const evidence = render(false);
+	if (!limits.save || signal?.aborted) return evidence;
+	try {
+		const id = await withTimeout(
+			limits.save(evidence),
+			Math.max(100, Math.min(2_000, deadline - Date.now())),
+			"Ledger save timed out",
+			signal,
+		);
+		return `${render(true)}\n\nFull review evidence: ${spillUrl(id)}`;
+	} catch (error) {
+		logger.warn("Review evidence could not be saved; showing full report", { error: errorMessage(error) });
+		return evidence;
+	}
 }
 
-export async function runReview(session: ToolSession, plan: ReviewRun, signal?: AbortSignal): Promise<string> {
+export async function runReview(
+	session: ToolSession,
+	plan: ReviewRun,
+	signal?: AbortSignal,
+	deadline?: number,
+): Promise<string> {
 	const dispatch: ReviewDispatch = async seat => {
 		const id = await reserveStructuredSubagentId(session, { label: seat.name });
+		seat.signal.throwIfAborted();
 		const verify = seat.role === "verify";
+		const discovery = seat.role === "review" || seat.role === "omission";
 		const receipts = verify ? new VerificationReceipts() : undefined;
 		const off =
 			receipts &&
@@ -276,6 +407,7 @@ export async function runReview(session: ToolSession, plan: ReviewRun, signal?: 
 				const payload = data as SubagentEventPayload;
 				if (payload.id === id) receipts.record(payload);
 			});
+		if (off) seat.signal.addEventListener("abort", off, { once: true });
 		try {
 			if (verify && (!off || session.getPlanModeState?.()?.enabled))
 				throw new Error("No trusted verification channel");
@@ -289,8 +421,12 @@ export async function runReview(session: ToolSession, plan: ReviewRun, signal?: 
 				outputSchema: seat.schema,
 				schemaMode: "strict",
 				structured: true,
-				signal,
-				maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+				signal: seat.signal,
+				onProgress: progress => seat.onProgress(progress.extractedToolData, progress.retryState),
+				maxRuntimeMs: seat.maxRuntimeMs,
+				checkpointByRequest: discovery ? 3 : undefined,
+				softRequestCeiling: plan.options.depth === "deep" ? 8 : discovery ? 5 : 4,
+				effort: plan.options.depth === "deep" ? undefined : "med",
 				enableIrc: false,
 			});
 			return receipts ? { ...result, receipts } : result;
@@ -298,8 +434,16 @@ export async function runReview(session: ToolSession, plan: ReviewRun, signal?: 
 			if (error instanceof StructuredSubagentError && error.result) return { ...error.result, error: error.message };
 			throw error;
 		} finally {
-			off?.();
+			if (off && !seat.signal.aborted) {
+				seat.signal.removeEventListener("abort", off);
+				off();
+			}
 		}
 	};
-	return executeReview(plan, dispatch, cfgTaskMaxConcurrency.get(session.settings), signal);
+	const artifacts = session.getArtifactManager?.();
+	return executeReview(plan, dispatch, cfgTaskMaxConcurrency.get(session.settings), signal, {
+		deadline: deadline === undefined ? undefined : deadline - 250,
+		maxRuntimeMs: cfgTaskMaxRuntimeMs.get(session.settings),
+		save: artifacts?.sessionDir ? text => artifacts.save(text) : undefined,
+	});
 }

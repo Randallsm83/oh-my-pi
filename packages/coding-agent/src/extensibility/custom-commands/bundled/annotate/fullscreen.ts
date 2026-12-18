@@ -15,6 +15,7 @@ import {
 } from "../../../../ui/overlays/panels/annotation-review-model";
 import { getEditorCommand, openEditorOnPath, openInEditor } from "../../../../utils/external-editor";
 import type { ReviewDepth } from "../review/diff";
+import type { ReviewExcerpt } from "../review/evidence";
 import type { ResolvedReviewTarget } from "../review/target";
 import type {
 	CodeReviewOverlayResult,
@@ -156,9 +157,18 @@ async function showAnnotationReview<T>(
 export async function showCodeReviewOverlay(
 	ctx: AnnotationOverlayContext,
 	target: ResolvedReviewTarget,
-	{ focus, depth, resumed }: { focus?: string; depth?: ReviewDepth; resumed?: AnnotationDraft } = {},
+	{
+		focus,
+		depth,
+		evidence,
+		resumed,
+	}: { focus?: string; depth?: ReviewDepth; evidence?: ReviewExcerpt[]; resumed?: AnnotationDraft } = {},
 ): Promise<CodeReviewOverlayResult | undefined> {
-	const draft = await openAnnotationDraft(ctx.sessionManager, { kind: "diff", target, focus, depth }, resumed);
+	const draft = await openAnnotationDraft(
+		ctx.sessionManager,
+		{ kind: "diff", target, focus, depth, evidence },
+		resumed,
+	);
 	if (draft.restored && !resumed) ctx.ui.notify("Restored the saved annotation draft.", "info");
 	const result = await showAnnotationReview<CodeReviewOverlayResult>(
 		ctx,

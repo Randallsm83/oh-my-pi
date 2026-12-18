@@ -152,6 +152,8 @@ export type ReviewDepth = "auto" | "quick" | "deep";
 
 export interface ReviewPlan {
 	assignments: string[];
+	/** Inclusive diff indices for the correctness assignments at the end of the plan. */
+	shardEnds?: number[];
 	reasons: string[];
 	omission: boolean;
 }
@@ -246,16 +248,18 @@ export function planReview(snapshot: ReviewDiffSnapshot | undefined, depth: Revi
 	// The table and remote diff URLs retain original indices, including gaps for exclusions.
 	const shards = Math.min(16 - (reviewers - 1), sections.length, Math.ceil(lines / 1000));
 	const assignments = REVIEW_LENSES.slice(0, reviewers);
+	const shardEnds: number[] = [];
 	if (shards > 1) {
 		assignments.shift();
 		for (let i = 0; i < shards; i++) {
 			const first = sections[Math.floor((i * sections.length) / shards)]!;
 			const last = sections[Math.floor(((i + 1) * sections.length) / shards) - 1]!;
+			shardEnds.push(last);
 			const area = first === last ? `diff index ${first}` : `diff indices ${first} through ${last}`;
 			assignments.push(`${REVIEW_LENSES[0]} Focus on ${area}.`);
 		}
 	}
-	return { assignments, reasons, omission };
+	return { assignments, reasons, omission, shardEnds };
 }
 
 /** Returns content rows only, preserving the patch's original row ordering. */

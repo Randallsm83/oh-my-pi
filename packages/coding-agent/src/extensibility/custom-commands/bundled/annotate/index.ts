@@ -22,6 +22,7 @@ import {
 	type ReviewTargetUI,
 	reviewRepository,
 } from "../review/target";
+import { ANNOTATE_CODE_REVIEW } from "./command";
 import { acquireFileTextReviewSource, createPromptTextReviewSource } from "./direct-source";
 import { type AnnotationDraft, loadAnnotationDrafts } from "./draft-store";
 import { showCodeReviewOverlay, showTextReviewOverlay } from "./fullscreen";
@@ -70,11 +71,6 @@ const defaultTextAnnotationDependencies: TextAnnotationDependencies = {
 	showTextReviewOverlay,
 	generateTextReviewContextSummary,
 };
-
-function parseCodeReviewFocus(args: string): string | undefined {
-	const match = args.trim().match(/^code-review(?:\s+([\s\S]*))?$/);
-	return match ? (match[1]?.trim() ?? "") : undefined;
-}
 
 function parseAnnotationSourceKind(args: string): AnnotationSourceKind | undefined {
 	const trimmed = args.trim();
@@ -184,7 +180,7 @@ async function finishCodeReview(
 		ctx.ui.notify(issue, "warning");
 		return undefined;
 	}
-	const result = await showOverlay(ctx, target, { focus, depth: options.depth, resumed });
+	const result = await showOverlay(ctx, target, { focus, depth: options.depth, evidence: options.evidence, resumed });
 	if (!result) return undefined;
 	const review = result.action === "review";
 	if (review && ctx.runReview) {
@@ -215,7 +211,7 @@ export async function runCodeReviewCommand(
 	const sessionCwd = liveCommandCwd(api, ctx);
 	let request: ReviewRequest;
 	try {
-		request = await resolveReviewRequest(parseCommandArgs(args), sessionCwd);
+		request = await resolveReviewRequest(parseCommandArgs(args), sessionCwd, ctx.signal);
 	} catch (error) {
 		ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
 		return undefined;
@@ -244,9 +240,9 @@ export async function runAnnotateCommand(
 	ctx: CustomCommandContext,
 	dependencies: Partial<TextAnnotationDependencies & CodeReviewDependencies> = {},
 ): Promise<string | undefined> {
-	const codeReviewFocus = parseCodeReviewFocus(args);
-	if (codeReviewFocus !== undefined) {
-		return runCodeReviewCommand(api, codeReviewFocus, ctx, dependencies);
+	const mode = args.match(ANNOTATE_CODE_REVIEW)?.[0];
+	if (mode) {
+		return runCodeReviewCommand(api, args.slice(mode.length).trimEnd(), ctx, dependencies);
 	}
 	if (!ctx.hasUI) {
 		ctx.ui.notify(
@@ -298,16 +294,18 @@ export async function runAnnotateCommand(
 					ctx.ui.notify("No saved annotation drafts in this session.", "info");
 					return undefined;
 				}
-				const labels = drafts.map(
-					({ source, state }, index) =>
-						`${index + 1}. ${source.kind === "diff" ? source.target.mode : source.source.label} — ${state.annotations.length} note(s)${state.editor?.text ? " + unfinished note" : ""}`,
-				);
+				const labels = drafts.map(({ source, state }, index) => {
+					const title = source.kind === "diff" ? source.target.mode : source.source.label;
+					const pins = source.kind === "diff" ? source.evidence : undefined;
+					const sources = pins?.map(row => row.citation.replace(/@([a-f0-9]{10})[a-f0-9]+:/, "@$1:")).join(", ");
+					return `${index + 1}. ${title}${sources ? ` [${sources}]` : ""} — ${state.annotations.length} note(s)${state.editor?.text ? " + unfinished note" : ""}`;
+				});
 				resumed = drafts[labels.indexOf((await ctx.ui.select("Resume an annotation draft", labels)) ?? "")];
 				if (!resumed) return undefined;
 				if (resumed.source.kind === "diff") {
-					const { target, focus, depth = "auto" } = resumed.source;
+					const { target, focus, depth = "auto", evidence } = resumed.source;
 					const { showCodeReviewOverlay: show } = { ...defaultCodeReviewDependencies, ...dependencies };
-					return finishCodeReview(ctx, target, focus, show, { depth, verify: false }, resumed);
+					return finishCodeReview(ctx, target, focus, show, { depth, evidence, verify: false }, resumed);
 				}
 				source = resumed.source.source;
 				break;

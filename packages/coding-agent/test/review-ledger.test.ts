@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	challengeSchema,
 	ReviewLedger,
@@ -8,6 +9,7 @@ import type { YieldItem } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { yieldSectionShapes } from "@oh-my-pi/pi-coding-agent/task/yield-assembly";
 import { assembleYieldResult } from "@oh-my-pi/pi-coding-agent/task/yield-sections";
 import { buildOutputValidator } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
+import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 
 const plan = { files: ["queue.ts"], target: "base..head", scoped: false, verify: false, omission: false, reviewers: 1 };
 const path = {
@@ -62,6 +64,28 @@ function review(observations: unknown[] = [], options = plan): ReviewLedger {
 }
 
 describe("review output contracts", () => {
+	it("offers a single coverage status enum for both incremental and terminal yields", () => {
+		const tool = new YieldTool({
+			cwd: "/tmp",
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			outputSchema: reviewSchema,
+		});
+		const { properties } = tool.parameters as { properties: { data: { anyOf: unknown[] } } };
+		const variants = properties.data.anyOf;
+		const row = expect.objectContaining({
+			type: "object",
+			properties: expect.objectContaining({
+				status: { type: "string", enum: ["examined", "excluded", "unresolved"] },
+			}),
+		});
+		expect(tool.strict).toBe(true);
+		expect(variants).toContainEqual(row);
+		expect(variants[0]).toMatchObject({ properties: { coverage: { items: row } } });
+	});
+
 	it("accepts individual yield rows and rejects undeclared fields, invalid priorities and incomplete final payloads", () => {
 		const reviewer = buildOutputValidator(reviewSchema).validator;
 		const challenge = buildOutputValidator(challengeSchema).validator;
@@ -71,6 +95,7 @@ describe("review output contracts", () => {
 		expect(reviewer?.validate({ coverage: [path] }).success).toBe(false);
 		expect(reviewer?.validate({ ...clean, observations: [{ ...finding, priority: 4 }] }).success).toBe(false);
 		expect(reviewer?.validate({ ...clean, coverage: [{ ...path, extra: true }] }).success).toBe(false);
+		expect(reviewer?.validateSection.get("coverage")?.({ ...path, status: "ignored" }).success).toBe(false);
 		expect(challenge?.validate({ decisions: [refutation] }).success).toBe(true);
 		expect(challenge?.validate({ decisions: [{ ...refutation, disposition: "approved" }] }).success).toBe(false);
 	});
@@ -115,6 +140,19 @@ describe("review output contracts", () => {
 		const ledger = review([], { ...plan, reviewers: 2 });
 		ledger.collect("second", { ...settled(clean), ...failure }, "review");
 		expect(ledger.verdict).toBe("Insufficient evidence");
+	});
+
+	it("does not count incomplete examined yields even when replaced by a valid terminal", () => {
+		const incomplete = { ...path, recovery: " \t" };
+		for (const item of [
+			{ type: ["coverage"], data: incomplete },
+			{ type: "result", data: { ...clean, coverage: [incomplete] } },
+		]) {
+			const ledger = new ReviewLedger(plan);
+			ledger.collect("reader", settled(clean, [{ ...item, status: "success" }]), "review");
+			expect(ledger.verdict).toBe("Insufficient evidence");
+			expect(ledger.coverage).toEqual([{ ...path, seat: "reader" }]);
+		}
 	});
 
 	it("does not trust valid metadata over malformed originals or discard a valid sibling", () => {
@@ -170,6 +208,7 @@ describe("review coverage and verification", () => {
 			const ledger = new ReviewLedger(plan);
 			ledger.collect("reader", settled({ ...clean, coverage: [{ ...path, evidence }] }), "review");
 			expect(ledger.verdict).toBe("Insufficient evidence");
+			expect(ledger.coverage).toHaveLength(0);
 		},
 	);
 
@@ -205,12 +244,13 @@ describe("review coverage and verification", () => {
 		expect(mixed.render()).toContain(excluded.evidence);
 	});
 
-	it.each(["path", "evidence", "before", "after", "consumers", "effects", "response", "recovery", "tests"])(
+	it.each(["file", "path", "evidence", "before", "after", "consumers", "effects", "response", "recovery", "tests"])(
 		"blocks a blank examined %s even beside a complete path",
 		field => {
 			const ledger = new ReviewLedger(plan);
 			ledger.collect("reader", settled({ ...clean, coverage: [path, { ...path, [field]: "  " }] }), "review");
 			expect(ledger.verdict).toBe("Insufficient evidence");
+			expect(ledger.coverage).toEqual([{ ...path, seat: "reader" }]);
 		},
 	);
 
@@ -237,6 +277,77 @@ describe("review coverage and verification", () => {
 		ledger.gap("changed target revision");
 		expect(ledger.render()).toStartWith("## Insufficient evidence");
 		expect(ledger.render()).toContain("changed target revision");
+	});
+});
+
+describe("compact review report", () => {
+	it("keeps scope, proof and gaps but counts path records instead of repeating their contracts", () => {
+		const ledger = new ReviewLedger({ ...plan, scoped: true, verify: true });
+		const excluded = {
+			...path,
+			status: "excluded",
+			path: "generated",
+			evidence: "generated fixture only",
+			tests: "",
+		};
+		const unresolved = { ...path, status: "unresolved", path: "missing caller", consumers: "" };
+		ledger.collect("reader", settled({ ...clean, coverage: [path, excluded, unresolved] }), "review");
+		ledger.verified("bun test queue.test.ts: 2 passed");
+		const report = ledger.render(true);
+		expect(report).toStartWith("## Insufficient evidence");
+		expect(report).toContain("base..head (scoped)");
+		expect(report).toContain("Verification: bun test queue.test.ts: 2 passed");
+		expect(report).toContain("unresolved path queue.ts — missing caller");
+		expect(report).toContain("1 examined, 1 excluded, 1 unresolved");
+		for (const detail of [path.path, path.recovery, excluded.evidence]) {
+			expect(report).not.toContain(detail);
+			expect(ledger.render()).toContain(detail);
+		}
+	});
+
+	it("summarizes settled refutations and duplicates without hiding surviving or undecided evidence", () => {
+		const survivor = { ...finding, summary: "Lost retry", evidence: "worker.ts:31 drops failed retries" };
+		const open = { ...finding, kind: "risk", summary: "Retry loop", evidence: "worker.ts:42 requeues indefinitely" };
+		const ledger = review([finding, { ...finding, summary: "Discarded job" }, survivor, open]);
+		const confirmed = { ...refutation, id: "O3", disposition: "confirmed", evidence: "worker.ts:31 skips retry" };
+		ledger.collect("challenge", settled({ decisions: [refutation, duplicate, confirmed] }), "challenge");
+		const report = ledger.render(true);
+		expect(report).toStartWith("## Changes requested");
+		expect(report).toContain("Refuted: 1; duplicates: 1");
+		expect(report).not.toContain(finding.summary);
+		expect(report).not.toContain(duplicate.evidence);
+		expect(report).toContain("O4: missing valid decision");
+		for (const detail of [survivor.summary, survivor.evidence, confirmed.evidence, open.summary, open.evidence])
+			expect(report).toContain(detail);
+		expect(ledger.render(false)).toContain(refutation.evidence);
+	});
+
+	it("keeps unsupported decisions and broken duplicate chains visible", () => {
+		const ledger = review([finding, { ...finding, summary: "Lost retry" }, { ...finding, summary: "Lost batch" }]);
+		const unsupported = { ...refutation, unverifiedPremises: ["worker runs on rejection"] };
+		const chain = { ...duplicate, id: "O3", duplicateOf: "O2" };
+		ledger.collect("challenge", settled({ decisions: [unsupported, duplicate, chain] }), "challenge");
+		const report = ledger.render(true);
+		expect(report).toStartWith("## Insufficient evidence");
+		expect(report).toContain("O1: unsupported refuted");
+		expect(report).toContain("O3: no surviving equivalent for duplicate of O2");
+		for (const summary of [finding.summary, "Lost retry", "Lost batch"]) expect(report).toContain(summary);
+		expect(report).not.toContain("Refuted:");
+	});
+
+	it("keeps a ruling that lists an unverified premise as unresolved, reported once, with its duplicate", () => {
+		const minor = { ...finding, priority: 2 };
+		const ledger = review([minor, { ...minor, summary: "Lost retry" }]);
+		const premise = "Whether another caller retries: worker.ts was not opened";
+		const ruling = { ...refutation, disposition: "confirmed", unverifiedPremises: [premise] };
+		const decisions = { decisions: [ruling, duplicate] };
+		ledger.collect("challenge", settled(decisions, [{ status: "success", data: decisions }]), "challenge");
+		const report = ledger.render();
+		expect(report).toStartWith("## Insufficient evidence");
+		expect(report).toContain("O1 [P2 finding, reader] unresolved");
+		expect(report).toContain(`challenge: ${ruling.evidence}`);
+		expect(report).toContain(`### Evidence needed\n- O1: ${premise}`);
+		expect(report.match(/^- O[12]: .*$/gm)).toEqual(["- O1: unsupported confirmed", `- O1: ${premise}`]);
 	});
 });
 
@@ -326,6 +437,59 @@ describe("independent dispositions", () => {
 		expect(ledger.render()).toContain("O1");
 	});
 
+	it("groups identical missing checks across IDs without merging their findings or granting approval", () => {
+		const ledger = review([finding, { ...finding, kind: "gap", summary: "Check queue recovery" }]);
+		const check = "Inspect the pinned worker for retries after rejection";
+		const open = { ...refutation, disposition: "unresolved", unverifiedPremises: [check] };
+		ledger.collect(
+			"challenge",
+			settled({ decisions: [open, { ...open, id: "O2", evidence: "worker source not in patch" }] }),
+			"challenge",
+		);
+		for (const report of [ledger.render(), ledger.render(true)]) {
+			expect(report).toStartWith("## Insufficient evidence");
+			expect(report).toContain(`### Evidence needed\n- O1, O2: ${check}`);
+			expect(report.split(check)).toHaveLength(2);
+			expect(report).toContain("O1 [P1 finding, reader] unresolved");
+			expect(report).toContain("O2 [P1 gap, reader] unresolved");
+			expect(report).toContain("worker source not in patch");
+		}
+	});
+
+	it.each(["unresolved", "deferred"])("rejects %s without a missing check even for a minor finding", disposition => {
+		const ledger = review([{ ...finding, priority: 3 }]);
+		const open = { ...refutation, disposition, owner: "queue team", evidence: "cannot verify retry policy" };
+		ledger.collect("challenge", settled({ decisions: [open] }), "challenge");
+		expect(ledger.verdict).toBe("Insufficient evidence");
+		expect(ledger.render(true)).toContain(`O1: ${disposition} needs a specific check`);
+		expect(ledger.render(true)).toContain(open.evidence);
+	});
+
+	it("keeps an anchored check actionable on a nonblocking finding but rejects a placeholder", () => {
+		for (const check of ["worker.ts:27 reachable?", "unknown"]) {
+			const ledger = review([{ ...finding, priority: 3 }]);
+			const open = { ...refutation, disposition: "unresolved", unverifiedPremises: [check] };
+			ledger.collect("challenge", settled({ decisions: [open] }), "challenge");
+			expect(ledger.verdict).toBe(check === "unknown" ? "Insufficient evidence" : "Approve");
+			expect(ledger.render(true)).toContain(`O1: ${check}`);
+		}
+	});
+
+	it("preserves missing checks from rejected and conflicting decisions without accepting them", () => {
+		const check = "Inspect retry policy for failed jobs";
+		const open = { ...refutation, disposition: "unresolved", unverifiedPremises: [check] };
+		for (const decisions of [
+			[refutation, open],
+			[{ ...open, disposition: "deferred" }],
+			[{ ...open, disposition: "out-of-scope" }],
+		]) {
+			const ledger = review([finding], { ...plan, scoped: true });
+			ledger.collect("challenge", settled({ decisions }), "challenge");
+			expect(ledger.verdict).toBe("Insufficient evidence");
+			expect(ledger.render(true)).toContain(`### Evidence needed\n- O1: ${check}`);
+		}
+	});
+
 	it.each(["unresolved", "refuted"])(
 		"keeps a conditional duplicate linked to a %s original without approving",
 		disposition => {
@@ -339,6 +503,7 @@ describe("independent dispositions", () => {
 			expect(report).toContain("O2 [P1 risk, reader] duplicate of O1");
 			expect(report).toContain(premise);
 			expect(report).not.toContain("missing valid decision");
+			expect(ledger.render(true)).toContain(premise);
 		},
 	);
 

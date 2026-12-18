@@ -139,6 +139,7 @@ import { ToolAbortError } from "../tools/tool-errors";
 import { resetYieldTurnState } from "../tools/yield";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { trackLateCleanup } from "../utils/late-cleanup";
+import { buildNamedToolChoice } from "../utils/tool-choice";
 import { isMainThread } from "../thread/identity";
 import { runFollowUpTurnOnHome, runSubprocessPlaced } from "../thread/executor-routing";
 import { existingSubagentWorkerPool, subagentWorkerPool } from "../thread/subagent-worker";
@@ -592,6 +593,10 @@ export interface ExecutorOptions {
 	 * watchdog is already suspended for the call's duration.
 	 */
 	maxRuntimeMs?: number;
+	/** Tighten the configured wrap-up threshold for a single time-bounded assignment. */
+	softRequestCeiling?: number;
+	/** Require a validated, nonterminal section by this assistant turn, before the final report. */
+	checkpointByRequest?: number;
 	/** Include IRC only when the invocation policy permits collaboration. */
 	enableIrc?: boolean;
 	enableLsp?: boolean;
@@ -1598,6 +1603,7 @@ interface RunMonitorArgs {
 	softRequestBudget: number;
 	/** Whether crossing the soft budget injects a wrap-up steering notice. */
 	softRequestBudgetNotice: boolean;
+	checkpointByRequest?: number;
 	/** Wall-clock cap in ms; 0 disables the timer. */
 	maxRuntimeMs: number;
 	/** Whether to periodically ask the agent for a completion estimate; see {@link isCompletionProbeEnabled}. */
@@ -1650,6 +1656,7 @@ interface SubagentRunMonitor {
 	/** The abort kind for this run, when an abort was requested. */
 	abortKind(): AbortReason | undefined;
 	terminalError(): string | undefined;
+	missingCheckpoint(): number | undefined;
 	/** True when the abort carries a precise external reason (signal / wall-clock / budget). */
 	hasExplicitAbortReason(): boolean;
 	/** Whether the (attempted) abort counts as a cancelled run rather than an internal failure. */
@@ -1774,6 +1781,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	let completionProbeStarted = false;
 	let yieldCalled = false;
 	let yieldCallPending = false;
+	let remainingCheckpointTurns = args.checkpointByRequest;
 	/**
 	 * A `yield` awaiting validation suppresses the soft-budget check for its
 	 * own turn (#5006). The check is deferred, not dropped: every turn that
@@ -2257,6 +2265,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			yieldCalled = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
 			yieldFailed = item?.status === "aborted";
 			yieldCallPending = false;
+			if (
+				remainingCheckpointTurns !== undefined &&
+				remainingCheckpointTurns > 0 &&
+				!yieldCalled &&
+				item?.status === "success" &&
+				!item.schemaOverridden &&
+				!item.error &&
+				item.data != null
+			) {
+				remainingCheckpointTurns = undefined;
+			}
 			if (yieldCalled) {
 				yieldInvalidatedByAsync = false;
 				yieldAcceptedAt = Date.now();
@@ -2642,6 +2661,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					progress.requests += 1;
 					const eventContent = isRecord(event) && "content" in event ? event.content : undefined;
 					const messageContent = getMessageContent(event.message) || eventContent;
+					const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
+					const failedAttempt = stopReason === "error" || stopReason === "aborted";
 					if (messageContent && Array.isArray(messageContent)) {
 						const turnText: string[] = [];
 						let startedMoreWork = false;
@@ -2656,7 +2677,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							}
 							if (block.type !== "toolCall" || typeof block.name !== "string") continue;
 							if (block.name === "yield") {
-								if (!yieldCalled) {
+								if (!yieldCalled && !failedAttempt) {
 									yieldCallPending = true;
 									flushProgress = true;
 								}
@@ -2671,8 +2692,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 						const hasText = text.trim().length > 0;
 						// A reminder reply's failed attempt is retried: its calls never
 						// ran, so only server work it completed counts.
-						const stopReason = isRecord(event.message) ? event.message.stopReason : undefined;
-						const failedAttempt = stopReason === "error" || stopReason === "aborted";
 						if (!failedAttempt && !startedMoreWork && hasText) awaitingToolReply = false;
 						const didWork = completedServerWork || (startedMoreWork && !(answeringTodoReminder && failedAttempt));
 						if (answeringTodoReminder && !didWork) {
@@ -2749,6 +2768,23 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							progress.contextTokens = occupied;
 						}
 					}
+				}
+				break;
+			}
+
+			case "turn_end": {
+				if (remainingCheckpointTurns === undefined || event.message.role !== "assistant") break;
+				if (event.message.stopReason === "error" || event.message.stopReason === "aborted") break;
+				// Wait for validation: a rejected submission on turn two still needs a forced retry.
+				remainingCheckpointTurns--;
+				if (remainingCheckpointTurns !== 1 || yieldCalled || !activeSession) break;
+				const choice = buildNamedToolChoice("yield", activeSession.model);
+				if (choice && typeof choice !== "string") {
+					activeSession.toolChoiceQueue.pushOnce(choice, {
+						now: true,
+						label: "yield-checkpoint",
+						onRejected: ({ reason }) => (reason === "error" || reason === "aborted" ? "requeue" : "drop"),
+					});
 				}
 				break;
 			}
@@ -2909,6 +2945,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		yieldAcceptedAt: () => yieldAcceptedAt,
 		runtimeLimitExceeded: () => runtimeLimitExceeded,
 		terminalError: () => terminalError,
+		missingCheckpoint: () => (remainingCheckpointTurns === undefined ? undefined : args.checkpointByRequest),
 		hasExplicitAbortReason: () =>
 			abortReason === "signal" ||
 			abortReason === "shutdown" ||
@@ -3728,6 +3765,11 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 	}
 	const wasAborted =
 		runtimeLimitExceeded || Boolean(done.aborted) || abortedViaYield || (!hasYield && Boolean(signal?.aborted));
+	const missed = monitor.missingCheckpoint();
+	if (missed !== undefined && !wasAborted && exitCode === 0) {
+		exitCode = 1;
+		stderr = `Missing incremental yield by request ${missed}`;
+	}
 	const finalAbortReason = wasAborted
 		? runtimeLimitExceeded
 			? monitor.resolveAbortReasonText()
@@ -5550,7 +5592,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Beyond this many idle live subagents, the longest-idle are parked at once. <= 0 disables.
 	const maxIdleAgents = Math.trunc(Number(cfgTaskMaxIdleAgents.get(settings)) || 0);
 	const pendingJobs = pendingJobsPolicy(settings, options.parentAgentId, worktree !== undefined);
-	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
+	const { softRequestBudget: configuredBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
+	const softRequestBudget = Math.min(configuredBudget, options.softRequestCeiling ?? configuredBudget);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
 	const restrictToolNames = options.restrictToolNames === true;
@@ -5634,6 +5677,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		sessionFile: subtaskSessionFile,
 		softRequestBudget,
 		softRequestBudgetNotice,
+		checkpointByRequest: options.checkpointByRequest,
 		maxRuntimeMs,
 		completionProbe,
 	});

@@ -7,11 +7,12 @@ import { ANNOTATION_DRAFTS_DIR } from "../../../../session/artifacts-dir-entries
 import type { ReadonlySessionManager } from "../../../../session/session-manager";
 import { writeFileAtomically } from "../../../../utils/atomic-file";
 import { parseReviewDiffSnapshot, type ReviewDepth } from "../review/diff";
+import type { ReviewExcerpt } from "../review/evidence";
 import type { ResolvedReviewTarget } from "../review/target";
 
 export type AnnotationDraftSource =
 	| { kind: "text"; source: TextReviewSource }
-	| { kind: "diff"; target: ResolvedReviewTarget; focus?: string; depth?: ReviewDepth };
+	| { kind: "diff"; target: ResolvedReviewTarget; focus?: string; depth?: ReviewDepth; evidence?: ReviewExcerpt[] };
 
 /** An `/annotate` session's notes, saved when its overlay closes without sending them for review. */
 export interface AnnotationDraft {
@@ -36,13 +37,15 @@ function draftDirectory(artifactsDir: string, sessionId: string): string {
 	return path.join(artifactsDir, ANNOTATION_DRAFTS_DIR, /^[\w-]+$/.test(sessionId) ? sessionId : hash(sessionId));
 }
 
-/** One draft per annotated source: the same text or the same frozen diff reopens it. */
+/** One draft per annotated text or frozen diff, focus and evidence. */
 export function annotationDraftKey(source: AnnotationDraftSource): string {
 	const { kind } = source;
-	const identity =
+	const identity: unknown[] =
 		kind === "text"
 			? [kind, source.source.kind, source.source.id, source.source.provenance ?? null, source.source.text]
 			: [kind, source.target.kind, source.target.mode, source.target.rawDiff, source.focus ?? null];
+	// Keep existing keys for drafts created without evidence.
+	if (kind === "diff" && source.evidence?.length) identity.push(source.evidence);
 	return hash(JSON.stringify(identity));
 }
 

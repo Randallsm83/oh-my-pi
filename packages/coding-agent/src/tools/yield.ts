@@ -213,16 +213,9 @@ function renderDataErrorConflictMessage(
 }
 
 /**
- * Expand a plain-object `data` schema into a strict union that ALSO accepts each
- * top-level section value (and array element) on its own. Agents that yield
- * incrementally (`type: ["findings"]`, `type: ["confidence"]`, …) submit one
- * section per call, so `data` is a single finding object or a lone verdict value
- * — never the full output object. Without this, strict-mode providers constrain
- * `data` to the whole schema and reject/—under constrained decoding—forbid the
- * partial. Every branch is a typed sub-schema, so strict representability holds;
- * the full-output object stays the first (terminal) branch. The assembled whole
- * is still validated against the full schema at finalization. Non-object / loose
- * schemas are returned unchanged.
+ * Keep the terminal object first, then let strict providers generate each incremental
+ * section accepted by the output validator. Arrays with `items` submit one item per
+ * call, even when that item is itself an array. Other sections submit the property value.
  */
 function withSectionVariants(dataSchema: Record<string, unknown>): Record<string, unknown> {
 	if (dataSchema.type !== "object") return dataSchema;
@@ -242,11 +235,7 @@ function withSectionVariants(dataSchema: Record<string, unknown>): Record<string
 	add(fullWithoutDescription);
 	for (const name in propRecord) {
 		const prop = propRecord[name];
-		add(prop);
-		if (prop !== null && typeof prop === "object") {
-			const propObj = prop as Record<string, unknown>;
-			if (propObj.type === "array") add(propObj.items);
-		}
+		add(isRecord(prop) && prop.type === "array" && prop.items != null ? prop.items : prop);
 	}
 	if (branches.length <= 1) return dataSchema;
 	return description !== undefined ? { description, anyOf: branches } : { anyOf: branches };

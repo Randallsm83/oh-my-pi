@@ -2,6 +2,9 @@ import type { CustomCommand, CustomCommandAPI, CustomCommandContext } from "../.
 import { ReviewCommand } from "../review";
 import type * as Runtime from "./index";
 
+/** Admission and execution must recognize the same raw command, including multiline input. */
+export const ANNOTATE_CODE_REVIEW = /^\s*code-review(?:\s+|$)/;
+
 /** Metadata advertised at startup; the annotation UI loads on completion or execution. */
 export class AnnotateCommand implements CustomCommand {
 	readonly name = "annotate";
@@ -13,8 +16,8 @@ export class AnnotateCommand implements CustomCommand {
 
 	/** Complete review flags without treating the review target or focus as an annotation file. */
 	async getArgumentCompletions(argumentPrefix: string, cwd: string, argumentSuffix?: string) {
-		const mode = argumentPrefix.match(/^\s*code-review\s+/)?.[0];
-		if (mode) {
+		const mode = argumentPrefix.match(ANNOTATE_CODE_REVIEW)?.[0];
+		if (mode && /\s$/.test(mode)) {
 			this.#review ??= new ReviewCommand(this.api);
 			const items = await this.#review.getArgumentCompletions(
 				argumentPrefix.slice(mode.length),

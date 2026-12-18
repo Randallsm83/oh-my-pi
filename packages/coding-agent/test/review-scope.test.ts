@@ -72,6 +72,105 @@ describe("review scope", () => {
 		expect(review.runs).toEqual([]);
 	});
 
+	it("freezes interleaved dependency ranges in request order without turning them into focus", async () => {
+		await using temp = await TempDir.create("review-source-");
+		const { cwd } = await initWorktreeFixture(temp, [], {
+			files: {
+				"src/loader.ts": "private preamble\nreadFlat();\nuseName();\nprivate tail\n",
+				"contract.md": "Flat lookup only\n",
+			},
+		});
+		const repo = vcs.requireGit(cwd);
+		const pin = (await repo.headSha())!;
+		const file = path.join(cwd, "src/loader.ts");
+		await Bun.write(file, "newer commit\n");
+		await repo.stageFiles(["src/loader.ts"]);
+		await repo.commitCreate("later", { noVerify: true });
+		await Bun.write(file, "working changes\n");
+		await using app = await TempDir.create("review-app-");
+		const { cwd: target } = await initWorktreeFixture(app, []);
+		await Bun.write(path.join(target, "lesson.txt"), "changed\n");
+		const review = host(temp.path());
+		const source = `./main@${pin}:src/loader.ts`;
+		const contract = `main@${pin}:contract.md:1-1`;
+		await review.execute(
+			"--evidence",
+			`${source}:2-2`,
+			target,
+			"--evidence",
+			`./${contract}`,
+			"--evidence",
+			`${source}:3-3`,
+		);
+		expect(review.runs[0]?.options).toMatchObject({
+			scoped: false,
+			evidence: [
+				{ citation: `main@${pin}:src/loader.ts:2-2`, text: "2:readFlat();" },
+				{ citation: contract, text: "1:Flat lookup only" },
+				{ citation: `main@${pin}:src/loader.ts:3-3`, text: "3:useName();" },
+			],
+		});
+		expect(review.runs[0]?.target.rawDiff).toContain("+changed");
+		expect(review.runs[0]?.focus).toBeUndefined();
+	});
+
+	it("rejects incomplete or unsafe evidence instead of reviewing with a partial attachment", async () => {
+		await using temp = await TempDir.create("review-invalid-");
+		const { cwd } = await initWorktreeFixture(temp, [], {
+			files: {
+				"src/a.ts": "one\ntwo\n",
+				binary: "x\0y",
+				long: "x\n".repeat(201),
+				wide: "é".repeat(4200),
+				huge: `a\n${"x".repeat(1024 * 1024)}`,
+			},
+		});
+		const repo = vcs.requireGit(cwd);
+		const pin = (await repo.headSha())!;
+		const tree = await repo.resolveRef(`${pin}^{tree}`);
+		if (!tree) throw new Error("Expected the fixture's root tree");
+		const prefix = `${cwd}@${pin}:`;
+		const valid = `${prefix}src/a.ts:1-1`;
+		const review = host(cwd);
+		await Bun.write(path.join(cwd, "new.ts"), "not committed");
+		await repo.stageFiles(["new.ts"]);
+		const wide = ["--evidence", `${prefix}wide:1-1`];
+		const eight = Array(8).fill(["--evidence", valid]).flat();
+		const control = host(cwd);
+		await control.execute(...eight);
+		await control.execute(...wide);
+		expect(control.runs[0]?.options.evidence).toHaveLength(8);
+		expect(control.runs[1]?.options.evidence?.[0]?.text).toBe(`1:${"é".repeat(4200)}`);
+		for (const invalid of [
+			`${cwd}@HEAD:src/a.ts:1-1`,
+			`${cwd}@${pin.slice(0, 8)}:src/a.ts:1-1`,
+			`${cwd}@${headSha}:src/a.ts:1-1`,
+			`${cwd}@${tree}:src/a.ts:1-1`,
+			`${cwd}/src@${pin}:src/a.ts:1-1`,
+			`https://example.test/r@${pin}:src/a.ts:1-1`,
+			`//example.test/r@${pin}:src/a.ts:1-1`,
+			...["../src/a.ts:1-1", "/src/a.ts:1-1", "src:1-1", "new.ts:1-1", "binary:1-1", "long:1-201", "huge:1-1"].map(
+				spec => prefix + spec,
+			),
+			...["", ":0-1", ":2-1", ":1-3", ":1-", ":1", ":1-1 extra"].map(range => `${prefix}src/a.ts${range}`),
+		]) {
+			await expect(review.execute("--evidence", valid, "--evidence", invalid)).rejects.toThrow(/--evidence/);
+		}
+		await expect(review.execute(...wide, ...wide)).rejects.toThrow(/--evidence/);
+		await expect(review.execute(...eight, "--evidence", valid)).rejects.toThrow(/--evidence/);
+		await expect(review.execute("--evidence=bad")).rejects.toThrow(/--evidence/);
+		await expect(review.execute("--evidence")).rejects.toThrow(/--evidence/);
+		expect(review.runs).toEqual([]);
+	});
+
+	it("never reads an evidence flag from prose or a literal argument", async () => {
+		for (const args of [["--"], ["explain"]]) {
+			const request = await resolveReviewRequest([...args, "--evidence", "bad"], ".");
+			expect(request.extraInstructions).toContain("--evidence bad");
+			expect(request.evidence).toBeUndefined();
+		}
+	});
+
 	it("freezes headless working changes and never guesses a previous head for them", async () => {
 		await using temp = await TempDir.create("review-work-");
 		const { cwd } = await initWorktreeFixture(temp, []);

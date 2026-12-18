@@ -154,6 +154,7 @@ export async function submitCliPrompt(
 		audios?: AudioContent[];
 		streamingBehavior?: "steer" | "followUp";
 		commandStart?: number;
+		reviewDeadline?: number;
 		onPromptAdmitted?: () => void;
 	} = {},
 ): Promise<void> {

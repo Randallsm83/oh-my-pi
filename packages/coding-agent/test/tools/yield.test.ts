@@ -3,9 +3,11 @@ import { Agent, type AgentEvent, validateAgentToolArguments } from "@oh-my-pi/pi
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { convertOpenAICodexResponsesTools } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { Model, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { validateJsonSchemaValue } from "@oh-my-pi/pi-ai/utils/schema";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { reviewSchema } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review/ledger";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { buildOutputValidator } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
@@ -662,6 +664,34 @@ describe("YieldTool", () => {
 			}
 		});
 
+		it("allows one review observation per section and keeps the array inside terminal results", async () => {
+			const tool = makeTool(reviewSchema);
+			const converted = toCodex(tool);
+			expect(converted.strict).toBe(true);
+			const row = { kind: "finding", priority: 1, summary: "Lost job", evidence: "queue.ts:16 discards a job" };
+			const terminal = { observations: [row], coverage: [] };
+			for (const schema of [getDataSchema(tool), toRecord(converted.parameters.properties).data]) {
+				expect(validateJsonSchemaValue(schema, row).success).toBe(true);
+				expect(validateJsonSchemaValue(schema, [row]).success).toBe(false);
+				expect(validateJsonSchemaValue(schema, terminal).success).toBe(true);
+			}
+			const type = ["observations"];
+			await expect(tool.execute("batch", { type, data: [row] })).rejects.toThrow("Send one element per call.");
+			const accepted = await tool.execute("row", { type, data: row });
+			expect(accepted.details).toMatchObject({ status: "success", data: row });
+		});
+
+		it("projects one row, not the matrix or an individual cell, for nested array sections", () => {
+			const tool = makeTool({
+				type: "object",
+				properties: { rows: { type: "array", items: { type: "array", items: { type: "number" } } } },
+			});
+			const schema = getDataSchema(tool);
+			expect(validateJsonSchemaValue(schema, [1, 2]).success).toBe(true);
+			expect(validateJsonSchemaValue(schema, [[1, 2]]).success).toBe(false);
+			expect(validateJsonSchemaValue(schema, 1).success).toBe(false);
+		});
+
 		it("emits no itemless arrays to Codex for an output schema array without items", () => {
 			const tool = makeTool({
 				type: "object",
@@ -669,6 +699,7 @@ describe("YieldTool", () => {
 				required: ["listeners"],
 				additionalProperties: false,
 			});
+			expect(validateJsonSchemaValue(getDataSchema(tool), ["listener"]).success).toBe(true);
 			const converted = toCodex(tool);
 			expect(converted.strict).toBeUndefined();
 			const itemless: unknown[] = [];

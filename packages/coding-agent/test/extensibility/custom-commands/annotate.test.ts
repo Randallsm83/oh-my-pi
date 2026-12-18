@@ -7,6 +7,7 @@ import type { VcsRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import type { ExtensionRender, ExtensionUiHost } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 import type {
@@ -43,6 +44,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/annotation-types";
 import * as gh from "@oh-my-pi/pi-coding-agent/tools/gh";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
+import { initWorktreeFixture } from "../../helpers/git-worktree";
 
 const ENTER = "\r";
 const UP = "\x1b[A";
@@ -332,6 +334,48 @@ describe("/annotate contracts", () => {
 		});
 	});
 
+	it("keeps notes separate by evidence and resumes frozen excerpts without reopening the repository", async () => {
+		using temp = TempDir.createSync("annotate-evidence-");
+		const { cwd } = await initWorktreeFixture(temp, [], {
+			files: { "contract.ts": "other contract\npinned contract\n" },
+		});
+		const sha = await vcs.requireGit(cwd).headSha();
+		if (!sha) throw new Error("Expected a committed evidence fixture");
+		const dir = temp.path();
+		const start = (range: string) => {
+			const args = `code-review acme/app#7 --verify --evidence ./main@${sha}:contract.ts:${range}`;
+			return (ctx: CustomCommandContext) =>
+				runAnnotateCommand(API, args, ctx, {
+					resolvePrReviewTarget: async () =>
+						createResolvedReviewTarget("pr", "PR acme/app#7", SAMPLE_DIFF, "Empty"),
+				});
+		};
+		await driveEditorOverlay(dir, ["A", "check pinned value", ENTER, "\x1b"], start("2-2"), dir);
+		const send = ["\t", "\t", UP, ENTER];
+		const other = await driveEditorOverlay(dir, ["A", "other note", ENTER, ...send], start("1-1"), dir);
+		expect(other).toContain("other contract");
+		expect(other).not.toContain("check pinned value");
+
+		await rm(cwd, { recursive: true });
+		const resume = (ctx: CustomCommandContext) => {
+			ctx.ui.select = async (_title, choices) => {
+				for (const label of choices) {
+					if (typeof label === "string" && label.includes("contract.ts:2-2")) return label;
+				}
+				throw new Error("Pinned draft missing from the chooser");
+			};
+			return runAnnotateCommand(API, "", ctx, { selectAnnotationSourceKind: async () => "draft" });
+		};
+		const prompt = await driveEditorOverlay(dir, send, resume, dir);
+		expect(prompt).toContain("check pinned value");
+		expect(prompt).toContain(`main@${sha}:contract.ts:2-2`);
+		expect(prompt).not.toContain("./main@");
+		expect(prompt).toContain("2:pinned contract");
+		expect(prompt).not.toContain("other contract");
+		expect(prompt).toContain("Static only");
+		expect(prompt).not.toContain("Run targeted regression tests");
+	});
+
 	it("resolves the selected local target in the live session cwd and pastes code notes without submitting", async () => {
 		const { ctx, select, pasted } = createContext({
 			selectResults: ["Code review", "2. Review uncommitted changes"],
@@ -597,7 +641,11 @@ describe("/annotate contracts", () => {
 			const command = new AnnotateCommand(API);
 			const prefix = '  code-review   "./review dir"  #7 --quick ';
 			const items = await command.getArgumentCompletions(`${prefix}--`, directory, " --full");
-			expect(items?.map(item => item.value)).toEqual([`${prefix}--verify`, `${prefix}--previous `]);
+			expect(items?.map(item => item.value)).toEqual([
+				`${prefix}--verify`,
+				`${prefix}--previous `,
+				`${prefix}--evidence `,
+			]);
 			expect(items?.every(item => item.requireSelectionOnEnter)).toBe(true);
 			expect(await command.getArgumentCompletions("code-review focus --v", directory)).toBeNull();
 		});

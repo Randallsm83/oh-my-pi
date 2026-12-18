@@ -1672,7 +1672,7 @@ describe("lsp regressions", () => {
 
 	it("reloads TypeScript projects after create before opening the new module (#12924, #12925)", async () => {
 		// tsserver pins a failed import resolution when the new module is opened before its filesystem watcher
-		// observes the create. The write path must await reloadProjects, not rely on watcher latency.
+		// observes the create. The write path must wait until the reload ran, not rely on watcher latency.
 		const source = path.join(cwd, "UsesMissing.ts");
 		const modulePath = path.join(cwd, "MissingClass.ts");
 		const sourceUri = fileToUri(source);
@@ -1695,8 +1695,20 @@ describe("lsp regressions", () => {
 					publish(srv, sourceUri, resolved ? [] : [missingModule]);
 					publish(srv, moduleUri, []);
 				} else if (message.method === "workspace/executeCommand") {
-					projectsReloaded = fs.existsSync(modulePath);
-					srv.reply(message, { success: projectsReloaded });
+					const params = JSON.stringify(message.params);
+					if (params.includes('"reloadProjects"')) {
+						projectsReloaded = fs.existsSync(modulePath);
+						// tsserver before 5.6 never answers a reload, and the server stops forwarding while it waits.
+						// Told not to wait, typescript-language-server 5.2 forwards the reload and answers with this error.
+						if (params.includes('"expectsResult":false')) {
+							srv.send({
+								id: message.id,
+								error: { code: -32603, message: "Cannot read properties of undefined (reading 'catch')" },
+							});
+						}
+					} else {
+						srv.reply(message, { success: projectsReloaded });
+					}
 				}
 			},
 		);
@@ -1712,14 +1724,14 @@ describe("lsp regressions", () => {
 		);
 
 		expect(projectsReloaded).toBe(true);
-		expect(server.messages("workspace/executeCommand").map(message => message.params)).toContainEqual({
-			command: "typescript.tsserverRequest",
-			arguments: [
-				"reloadProjects",
-				{},
-				{ executionTarget: 0, expectsResult: true, isAsync: false, lowPriority: false },
-			],
-		});
+		const options = { executionTarget: 0, isAsync: false, lowPriority: false };
+		expect(server.messages("workspace/executeCommand").map(message => message.params)).toEqual([
+			{
+				command: "typescript.tsserverRequest",
+				arguments: ["reloadProjects", {}, { ...options, expectsResult: false }],
+			},
+			{ command: "typescript.tsserverRequest", arguments: ["status", {}, { ...options, expectsResult: true }] },
+		]);
 		expect(modulePinnedMissing).toBe(false);
 		expect(await fresh()).toEqual([]);
 	});

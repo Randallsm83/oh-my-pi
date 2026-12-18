@@ -578,6 +578,11 @@ export function releaseShellSessions(agentSessionKey: string | undefined): void 
 	}
 }
 
+/** Even a shell without live jobs can own variables, functions or a working directory. */
+export function hasResidentShell(): boolean {
+	return shellSessions.size > 0 || shellSessionsInUse.size > 0 || retainedShells.size > 0;
+}
+
 /**
  * Every live external the shells of an agent session hold, in or between runs (`&`/`nohup &`
  * jobs left running included), with whether the shell's `nohup` started it: its persistent

@@ -5,6 +5,9 @@ import { getProjectDir, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ArtifactAllocator } from "../../tools/streaming-output";
 import type { Settings } from "../../config/settings";
 import type { ToolSession } from "../../tools";
+import { clientLink, isMainEvalOwner, isParking } from "../../hibernate/link";
+import type { PythonRetention } from "../../hibernate/python-client";
+import { evalEnvPassthrough } from "../settings";
 import { formatTimeoutNotice } from "../../tools/details/bash";
 import {
 	abortReasonError,
@@ -23,7 +26,7 @@ import {
 } from "../executor-base";
 import type { JsStatusEvent } from "../js/shared/types";
 import { getEnabledEvalPreludes } from "../preludes";
-import { updateEvalState } from "../state";
+import { getEvalState, updateEvalState } from "../state";
 import { type EvalToolDescriptor, type EvalToolInvokeResult, parseEvalToolDescriptors } from "../types";
 import {
 	createKernelSessionRegistry,
@@ -98,6 +101,8 @@ export interface PythonExecutorOptions {
 	settings?: Settings;
 	/** Restart the kernel before executing */
 	reset?: boolean;
+	/** @internal A tool lookup may reattach a parked kernel, but must never start one. */
+	attachOnly?: boolean;
 	/** Session file path for accessing task outputs */
 	sessionFile?: string;
 	/**
@@ -247,18 +252,44 @@ const formatKernelTimeoutAnnotation = formatSessionKernelTimeoutAnnotation;
 /** The `eval.envPassthrough.*` environment each kernel started with, for kernels started with session settings. */
 const kernelEnvKeys = new WeakMap<PythonKernel, string>();
 
+function kernelEnvKey(options: PythonExecutorOptions): string | undefined {
+	if (!options.settings) return undefined;
+	const env = envPassthroughKey(options.settings);
+	// The grants themselves matter even if no variable currently matches a changed rule.
+	return isMainEvalOwner(options.kernelOwnerId)
+		? JSON.stringify([env, evalEnvPassthrough(options.settings), options.interpreter])
+		: env;
+}
+
 async function startKernel(cwd: string, options: PythonExecutorOptions): Promise<PythonKernel> {
 	requireRemainingTimeoutMs(options.deadlineMs);
+	const sessionId = options.toolSession?.getSessionId?.() ?? undefined;
+	const envKey = kernelEnvKey(options);
+	let retention: PythonRetention | undefined;
+	if (options.kernelMode !== "per-call" && isMainEvalOwner(options.kernelOwnerId)) {
+		const link = clientLink();
+		if (!link || !sessionId || !options.sessionId || !envKey) throw new Error("Missing retained Python session");
+		retention = {
+			link,
+			sessionId,
+			file: options.toolSession?.getSessionFile?.() ?? undefined,
+			evalId: options.sessionId,
+			envKey,
+			reset: options.reset === true,
+			attachOnly: options.attachOnly === true,
+		};
+	}
 	const kernel = await PythonKernel.start({
 		cwd,
-		env: buildManagedKernelEnv(options),
+		env: retention ? undefined : buildManagedKernelEnv(options),
 		signal: options.signal,
 		deadlineMs: options.deadlineMs,
 		interpreter: options.interpreter,
 		settings: options.settings,
-		sessionId: options.toolSession?.getSessionId?.() ?? undefined,
+		sessionId,
+		retention,
 	});
-	if (options.settings) kernelEnvKeys.set(kernel, envPassthroughKey(options.settings));
+	if (envKey !== undefined) kernelEnvKeys.set(kernel, envKey);
 	return kernel;
 }
 
@@ -336,9 +367,16 @@ async function replaceSessionKernel(
 	return await waitForPromiseWithCancellation(deferred.promise, options, PythonExecutionCancelledError);
 }
 
-async function shutdownInvalidatedSession(session: PythonSession): Promise<KernelShutdownResult> {
+async function shutdownInvalidatedSession(session: PythonSession, resetting: boolean): Promise<KernelShutdownResult> {
 	const replacement = session.replacement;
 	if (replacement) await replacement.promise.catch(() => undefined);
+	if (!resetting && isParking() && session.kernel.requiresExplicitReset) {
+		const toolSession = session.stateSessions.values().next().value;
+		const runtime =
+			toolSession && getEvalState(toolSession)?.runtimes.find(entry => entry.kernelId === session.kernel.id);
+		await session.kernel.detach(runtime?.loadedPaths ?? []);
+		return { confirmed: true };
+	}
 	return await session.kernel.shutdown();
 }
 
@@ -350,13 +388,16 @@ async function acquireLiveSessionKernel(
 ): Promise<PythonKernel> {
 	while (context.sessions.get(session.sessionKey) === session) {
 		const kernel = session.kernel;
-		// The environment is fixed at kernel start: a retained kernel started under other
-		// `eval.envPassthrough.*` values is restarted, so added variables appear and removed ones go.
+		// A local kernel restarts on env changes. A supervisor-owned kernel needs an explicit reset.
 		const startedEnv = kernelEnvKeys.get(kernel);
 		const stale =
 			startedEnv !== undefined &&
-			options.settings !== undefined &&
-			startedEnv !== envPassthroughKey(options.settings);
+			(options.settings !== undefined || kernel.requiresExplicitReset) &&
+			startedEnv !== kernelEnvKey(options);
+		if (kernel.requiresExplicitReset) {
+			if (stale) throw new Error("Python environment or interpreter changed; use reset: true");
+			if (!kernel.isAlive()) throw new Error("Python kernel lost; use reset: true");
+		}
 		if (kernel.isAlive() && !stale) {
 			reportKernelAlive(session, kernel, options.toolSession);
 			return kernel;
@@ -442,6 +483,10 @@ const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutor
 	cancelledErrorClass: PythonExecutionCancelledError,
 	buildSessionKey: (sessionId, cwd, options) => {
 		const normalizedCwd = normalizeKernelSessionCwd(cwd);
+		// A second SDK owner must never acquire the main tab's retained process, even for the same file.
+		if (isMainEvalOwner(options.kernelOwnerId)) {
+			return `retained\0${options.kernelOwnerId}\0${sessionId}\0${normalizedCwd}`;
+		}
 		return `${sessionId}\0${normalizedCwd}\0${normalizeExplicitInterpreter(normalizedCwd, options.interpreter)}`;
 	},
 	createSession: session => ({ ...session, generation: 0, stateSessions: new Set() }),
@@ -471,7 +516,7 @@ const sessionRegistry = createKernelSessionRegistry<PythonKernel, PythonExecutor
 	invalidateSession: session => {
 		session.generation += 1;
 	},
-	shutdownSession: session => shutdownInvalidatedSession(session),
+	shutdownSession: shutdownInvalidatedSession,
 	validateKernel: (session, kernel) => session.kernel === kernel,
 });
 
@@ -499,22 +544,25 @@ async function invokePythonToolRequest(
 	options: PythonToolInvokeOptions,
 ): Promise<PythonToolRequestOutcome> {
 	const cwd = normalizeKernelSessionCwd(options.cwd);
-	const kernel = sessionRegistry.peekLiveKernel(cwd, {
-		cwd,
-		sessionId: options.sessionId,
-		interpreter: options.interpreter,
-		kernelOwnerId: options.kernelOwnerId,
-	});
-	if (!kernel) throw new EvalKernelNotRunningError("Python");
-
+	const retained = isMainEvalOwner(options.kernelOwnerId);
 	const bridgeOptions: PythonExecutorOptions = {
 		cwd,
 		sessionId: options.sessionId,
 		interpreter: options.interpreter,
 		kernelOwnerId: options.kernelOwnerId,
 		toolSession: options.toolSession,
+		settings: options.toolSession.settings,
+		attachOnly: true,
 		signal: options.signal,
 	};
+	let kernel = sessionRegistry.peekLiveKernel(cwd, bridgeOptions);
+	if (retained) {
+		if (!kernel && (await clientLink()?.call("py.has", options.sessionId)) !== true) {
+			throw new EvalKernelNotRunningError("Python");
+		}
+		kernel = (await sessionRegistry.acquireKernel(cwd, bridgeOptions)).kernel;
+	}
+	if (!kernel) throw new EvalKernelNotRunningError("Python");
 	await ensureToolBridge(bridgeOptions);
 
 	const runId = Snowflake.next();
@@ -525,7 +573,13 @@ async function invokePythonToolRequest(
 		emitStatus: undefined,
 	});
 	try {
-		const execution = await kernel.invokeTool(request, { id: runId, signal: options.signal });
+		const execution = await kernel.invokeTool(request, {
+			id: runId,
+			signal: options.signal,
+			env: retained
+				? buildManagedKernelEnvPatch({ bridge: bridgeOptions.bridge, bridgeSessionId: options.sessionId })
+				: undefined,
+		});
 		return { execution, envelope: execution.reply };
 	} finally {
 		unregister();
@@ -569,10 +623,15 @@ export function livePythonKernelsOwnedBy(ownerId: string): PythonKernel[] {
 
 export async function disposeAllKernelSessions(): Promise<void> {
 	await sessionRegistry.disposeAll();
+	if (!isParking()) await clientLink()?.call("py.release", {});
 }
 
 export async function disposeKernelSessionsByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void> {
 	await sessionRegistry.disposeByOwner(ownerId, options);
+	if (isMainEvalOwner(ownerId) && !isParking()) {
+		// On a session switch the previous interpreter can still be parked, with no local session yet.
+		await clientLink()?.call("py.release", { keep: options?.keepSessionId });
+	}
 }
 
 export async function executePythonWithKernel(

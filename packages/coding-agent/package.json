@@ -311,6 +311,10 @@
 			"types": "./src/binja/*.ts",
 			"import": "./src/binja/*.ts"
 		},
+		"./hibernate/*": {
+			"types": "./src/hibernate/*.ts",
+			"import": "./src/hibernate/*.ts"
+		},
 		"./ida": {
 			"types": "./src/ida/index.ts",
 			"import": "./src/ida/index.ts"

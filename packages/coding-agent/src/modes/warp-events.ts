@@ -169,6 +169,7 @@ function messageText(content: unknown): string {
  */
 export function createWarpEventBridgeExtension(): ExtensionFactory {
 	return api => {
+		api.registerHibernation?.();
 		let emitter: WarpEventEmitter | undefined;
 		let activePrompt: string | undefined;
 		let getCwd: (() => string) | undefined;

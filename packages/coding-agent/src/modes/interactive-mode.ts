@@ -84,6 +84,8 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
+import { clientLink } from "../hibernate/link";
+import { supervisedDriver } from "../hibernate/terminal";
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
 import { copyLocalArtifacts, type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 
@@ -2220,7 +2222,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #startShell(clearHistory: boolean): Promise<void> {
-		await this.#frame.start({ clearHistory, resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
+		const idle = clientLink();
+		await this.#frame.start({
+			clearHistory,
+			resizeScrollback: cfgTuiResizeScrollback.get(this.settings),
+			driver: idle ? supervisedDriver(idle) : undefined,
+		});
 	}
 
 	/** The terminal renderer's presented frames, for `/record` and the live stream (none natively). */
@@ -6946,6 +6953,29 @@ export class InteractiveMode implements InteractiveModeContext {
 		return sessionId && sessionFile && this.sessionManager.isSessionOnDisk() ? sessionId : undefined;
 	}
 
+	get hasLiveInteractiveWork(): boolean {
+		return !!(
+			this.#teardownFailed ||
+			this.#ownedWorktrees.length ||
+			this.#worktreesInHook.size ||
+			this.#streamPublisher ||
+			this.#recorder ||
+			this.#recorderStarting ||
+			this.#pendingCommandOutput.length ||
+			this.#runningSubagentCount ||
+			this.collabGuest ||
+			this.collabController.host ||
+			this.collabController.autoStartMode !== "off"
+		);
+	}
+
+	/** The supervisor already holds the journal. Never offer normal quit prompts during this exit. */
+	async retireForIdle(): Promise<void> {
+		this.#beginClose();
+		await this.#teardown({ reason: postmortem.Reason.EXIT });
+		await postmortem.quit();
+	}
+
 	/** Claim the one-shot `shutdown()`/`restart()` close before any await. */
 	#beginClose(): AbortSignal {
 		this.#isShuttingDown = true;
@@ -7156,6 +7186,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			return await host.suspend(async () => {
 				setTerminalTitleHandoff(true);
+				const idle = clientLink();
+				if (idle) await idle.call("suspend");
 				return await run();
 			});
 		} finally {

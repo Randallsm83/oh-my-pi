@@ -35,6 +35,8 @@ import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
 import { type Settings, withActiveSettings } from "../../config/settings";
+import { bindExtensionSession } from "../../hibernate/extensions-client";
+import { clientLink } from "../../hibernate/link";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { ContextGauge } from "../../ui/status/facts";
@@ -1110,6 +1112,19 @@ export class ExtensionRunner {
 		this.#ownedUi.clear();
 		this.#mode = mode;
 		this.#initialized = true;
+		if (mode === "tui" && this.agent.kind === "main" && clientLink()) {
+			bindExtensionSession(() => ({
+				sessionId: this.sessionManager.getSessionId(),
+				extensions: this.extensions,
+				busy:
+					!this.#sessionStartEvent ||
+					this.#todoClosed ||
+					this.#deliveryTails.size > 0 ||
+					this.#agentTeardowns.size > 0 ||
+					this.#toolRegistrationBarrier !== undefined ||
+					this.#suspendedExtensions.size > 0,
+			}));
+		}
 
 		// Re-initialize (e.g. a mode switch rewiring UI/runtime actions) must not
 		// accumulate duplicate global registrations — drop the prior generation before

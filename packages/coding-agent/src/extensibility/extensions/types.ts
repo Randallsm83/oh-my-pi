@@ -2191,6 +2191,33 @@ export type ShortcutConflict =
 	| { kind: "keybinding"; keybindings: Keybinding[] }
 	| { kind: "extension"; extensionPath: string };
 
+/** A file queue remains owned by the extension; the supervisor only observes names. */
+export interface ExtensionWakeSource {
+	directory: string;
+	suffix: string;
+	pollMs: number;
+	/** Existing JSON presence record. Only its `pid` and `updatedAt` change while parked. */
+	heartbeat: { file: string; intervalMs: number };
+}
+
+export interface ExtensionHibernation {
+	/** Synchronous, side-effect-free veto. Return undefined only when a fresh factory can reconstruct state. */
+	blocker?(sessionId: string): string | undefined;
+	/** Absolute paths, resolved afresh for the current session before each handoff. */
+	wake?(sessionId: string): ExtensionWakeSource;
+	/** Resume normal polling after startup, restore or an aborted park. */
+	onReady?(): void;
+}
+
+export interface ExtensionHibernationStatus {
+	/** False during startup and from checkpoint preparation through process exit. */
+	isActive(): boolean;
+	/** No admitted submission, active run or queued delivery remains; safe to reconcile unacknowledged work. */
+	isSettled(): boolean;
+	/** True from the park commit request through teardown, false again if the commit is refused. Never true on a normal shutdown. */
+	isParking(): boolean;
+}
+
 /**
  * ExtensionAPI passed to extension factory functions.
  *
@@ -2215,6 +2242,9 @@ export interface ExtensionAPI {
 
 	/** Injected pi-coding-agent exports for accessing SDK utilities */
 	pi: typeof PiCodingAgent;
+
+	/** Opt into idle restart. No registration vetoes parking. Returns undefined outside supervised sessions. */
+	registerHibernation?(options?: ExtensionHibernation): ExtensionHibernationStatus | undefined;
 
 	// =========================================================================
 	// Event Subscription
@@ -2892,6 +2922,7 @@ export interface Extension {
 	path: string;
 	resolvedPath: string;
 	label?: string;
+	hibernation?: ExtensionHibernation;
 	handlers: Map<string, HandlerFn[]>;
 	tools: Map<string, RegisteredTool<any, any>>;
 	toolRegistrationListeners?: Set<ToolRegistrationListener>;

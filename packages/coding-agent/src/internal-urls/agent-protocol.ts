@@ -29,7 +29,7 @@ import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry
 import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/persisted-agents";
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
-import { agentMesh } from "../irc/mesh";
+import { agentMesh, meshPid } from "../irc/mesh";
 import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
@@ -83,7 +83,7 @@ function pidTarget(url: InternalUrl): PidTarget | undefined {
 	const [id, ...segments] = url.pathname.split("/").filter(Boolean).map(decodeSegment);
 	if (id && /[/\\\0]/.test(id)) throw new Error("Invalid agent ID in PID-qualified URL.");
 	const pid = Number(host);
-	return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === process.pid };
+	return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === meshPid() };
 }
 
 /**
@@ -519,7 +519,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				content,
 				contentType: "application/json",
 				size: Buffer.byteLength(content, "utf-8"),
-				notes: [`This instance: ${process.pid}`],
+				notes: [`This instance: ${meshPid()}`],
 				shape: "value",
 			};
 		}
@@ -537,7 +537,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			notes: [`This instance: ${process.pid}`],
+			notes: [`This instance: ${meshPid()}`],
 			shape: "document",
 		};
 	}

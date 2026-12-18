@@ -9,10 +9,10 @@
  * `{"type":"exit"}` and escalates to SIGTERM/SIGKILL on timeout.
  */
 import * as path from "node:path";
-import type { Subprocess } from "bun";
 import { $env, $flag, getSafeProjectCwd, isBunTestRuntime, isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../config/settings";
-import { registerOnBoard } from "../../daemon/client";
+import { openPython, type PythonRetention, type PythonTransport } from "../../hibernate/python-client";
+import { MANAGED_KERNEL_ENV_KEYS } from "../executor-base";
 import {
 	BaseKernel,
 	getRemainingTimeMs,
@@ -35,9 +35,9 @@ import {
 	resolvePythonRuntime,
 	settingsPythonEnv,
 } from "./runtime";
-import { hostHasInheritableConsole, shouldDetachKernel, shouldHideKernelWindow } from "./spawn-options";
+import { spawnPythonRunner } from "./process";
 import type { PythonToolRequest } from "./executor";
-import { PYTHON_INTERRUPT_EVENT_ENV, WindowsInterruptEvent } from "./windows-interrupt";
+import type { WindowsInterruptEvent } from "./windows-interrupt";
 
 export type {
 	KernelExecuteOptions,
@@ -245,6 +245,8 @@ export interface PythonKernelStartOptions extends KernelStartOptions {
 	sessionId?: string;
 	/** The owning session's settings (`eval.envPassthrough.*`, shell env); process settings when absent. */
 	settings?: Settings;
+	/** Main interactive session only. The client still owns initialization and the cell protocol. */
+	retention?: PythonRetention;
 }
 
 export class PythonKernel extends BaseKernel {
@@ -253,6 +255,7 @@ export class PythonKernel extends BaseKernel {
 	/** Cells submitted via {@link execute} that have not settled; see {@link invokeTool} for why Windows needs it. */
 	#runningCells = 0;
 	#interruptEvent: WindowsInterruptEvent | null = null;
+	#transport?: PythonTransport;
 
 	/** @param pythonPath Interpreter executable this kernel runs on; reported as the runtime in eval state. */
 	private constructor(
@@ -277,6 +280,16 @@ export class PythonKernel extends BaseKernel {
 					storeHistory: opts?.storeHistory ?? !(opts?.silent ?? false),
 				}),
 		});
+	}
+
+	get requiresExplicitReset(): boolean {
+		return this.#transport !== undefined;
+	}
+
+	async detach(loadedPaths: readonly string[]): Promise<void> {
+		if (this.#transport && this.isAlive()) {
+			await this.#transport.detach([...this.#installedPreludes.values()], loadedPaths);
+		}
 	}
 
 	/** Cells and kernel-tool calls submitted so far; a change between two reads means the kernel was used. */
@@ -316,7 +329,7 @@ export class PythonKernel extends BaseKernel {
 		const id = options?.id ?? Snowflake.next();
 		return await this.submitRequest(
 			id,
-			JSON.stringify({ type: "tool", id, ...request }),
+			JSON.stringify({ type: "tool", id, ...request, env: options?.env }),
 			options,
 			JSON.stringify({ type: "tool_cancel", id }),
 		);
@@ -344,6 +357,16 @@ export class PythonKernel extends BaseKernel {
 	 * Without the event the interrupt is skipped, and the caller's escalation ends the kernel.
 	 */
 	override async interrupt(): Promise<void> {
+		if (this.#transport) {
+			if (!this.isAlive()) return;
+			try {
+				await this.#transport.interrupt();
+			} catch (err) {
+				// BaseKernel still escalates if the runner does not acknowledge the interrupt.
+				logger.warn("Failed to interrupt retained Python", { error: String(err) });
+			}
+			return;
+		}
 		if (process.platform !== "win32") return await super.interrupt();
 		if (this.isAlive()) this.#interruptEvent?.set();
 	}
@@ -414,8 +437,13 @@ export class PythonKernel extends BaseKernel {
 		for (const [key, value] of Object.entries(runtime.env)) {
 			if (typeof value === "string") spawnEnv[key] = value;
 		}
-		for (const [key, value] of Object.entries(options.env ?? {})) {
-			if (typeof value === "string") spawnEnv[key] = value;
+		if (options.retention) {
+			// Bridge credentials and touch routes live for one cell, not for the supervisor's lifetime.
+			for (const key of MANAGED_KERNEL_ENV_KEYS) delete spawnEnv[key];
+		} else {
+			for (const [key, value] of Object.entries(options.env ?? {})) {
+				if (typeof value === "string") spawnEnv[key] = value;
+			}
 		}
 		// Logs what each cell, and the Python, Node and Bun it starts, change once the cell names a touch channel
 		// (`PI_TOUCH_SOCK` / `PI_TOUCH_ID`; see ../touch-hook/env.ts).
@@ -430,55 +458,38 @@ export class PythonKernel extends BaseKernel {
 		if (process.platform === "darwin") spawnEnv.MallocLargeCache ??= "0";
 
 		const scriptPath = await stageRunnerScript("omp-python-runner", "py", RUNNER_SCRIPT);
-		const kernel = new PythonKernel(Snowflake.next(), runtime.pythonPath);
-		const interruptEvent =
-			process.platform === "win32"
-				? WindowsInterruptEvent.create(`Local\\omp-python-interrupt-${process.pid}-${kernel.id}`)
-				: null;
-		if (interruptEvent) spawnEnv[PYTHON_INTERRUPT_EVENT_ENV] = interruptEvent.name;
-		kernel.#interruptEvent = interruptEvent;
-
-		let proc: Subprocess<"pipe", "pipe", "pipe">;
-		try {
-			proc = Bun.spawn([runtime.pythonPath, "-u", scriptPath], {
-				// See probePythonKernelAvailability: survive a removed session cwd.
-				cwd: getSafeProjectCwd(options.cwd),
-				detached: shouldDetachKernel(process.platform),
-				env: spawnEnv,
-				stdin: "pipe",
-				stdout: "pipe",
-				stderr: "pipe",
-				windowsHide: shouldHideKernelWindow({
-					platform: process.platform,
-					hostHasInheritableConsole: hostHasInheritableConsole(),
-				}),
-			});
-		} catch (err) {
-			interruptEvent?.close();
-			throw err;
+		const launch = {
+			id: Snowflake.next(),
+			sessionId: options.sessionId,
+			cwd: options.cwd,
+			pythonPath: runtime.pythonPath,
+			scriptPath,
+			env: spawnEnv,
+		};
+		if (options.retention) options.signal?.throwIfAborted();
+		const transport = options.retention && (await openPython(launch, options.retention));
+		const kernel = new PythonKernel(transport?.id ?? launch.id, runtime.pythonPath);
+		if (transport) {
+			kernel.#transport = transport;
+			kernel.setProcess(transport);
+			if (transport.preludes) {
+				for (const prelude of transport.preludes) kernel.#installedPreludes.set(prelude.name, prelude);
+				return kernel;
+			}
+		} else {
+			const { proc, interruptEvent } = spawnPythonRunner(launch);
+			kernel.#interruptEvent = interruptEvent;
+			kernel.setProcess(proc);
 		}
-
-		kernel.setProcess(proc);
-		const board = registerOnBoard({
-			kind: "external",
-			scope: { kind: "session", id: options.sessionId || `process-${process.pid}` },
-			key: `python-eval:${proc.pid}`,
-			label: `python eval (${path.basename(runtime.pythonPath)})`,
-			pid: proc.pid,
-		});
-		// Exit covers every teardown path: shutdown, kill, and crashes.
-		void proc.exited.finally(() => {
-			board.dispose();
-			interruptEvent?.close();
-		});
 
 		const startup = { signal: options.signal, deadlineMs: options.deadlineMs };
 		const startupBudget = Math.min(getRemainingTimeMs(startup.deadlineMs) ?? STARTUP_TIMEOUT_MS, STARTUP_TIMEOUT_MS);
 
 		try {
-			const initScript = buildInitScript(options.cwd, options.env);
+			const initScript = buildInitScript(options.cwd, transport ? undefined : options.env);
 			await kernel.executeWithBudget(initScript, startup.signal, startupBudget, "Python kernel init");
 			await kernel.executeWithBudget(PYTHON_PRELUDE, startup.signal, startupBudget, "Python kernel prelude");
+			await transport?.ready();
 			return kernel;
 		} catch (err) {
 			await kernel.shutdown({ timeoutMs: SHUTDOWN_GRACE_MS }).catch(() => {});

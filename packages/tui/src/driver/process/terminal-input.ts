@@ -119,6 +119,8 @@ export interface ConsoleMode {
 		onText: (text: string) => void,
 		onResize: (columns: number, rows: number) => void,
 		onFail: (reason: string) => void,
+		/** An incomplete escape sequence or paste must not be discarded on terminal handoff. */
+		hasPendingInput: () => boolean,
 	): (() => void) | null;
 }
 
@@ -446,6 +448,7 @@ export class ProcessTerminalInput implements TerminalInput {
 					this.#onData,
 					(columns, rows) => this.#resize({ columns, rows }),
 					() => this.#disconnected("stdin failed"),
+					() => this.#decoder.inPaste || this.#decoder.pending.length > 0,
 				) ?? null;
 		}
 		if (!this.#stopConsoleReader) this.#stdin.on("data", this.#onData);

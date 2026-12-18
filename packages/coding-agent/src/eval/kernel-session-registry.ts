@@ -30,6 +30,7 @@ interface RegistryKernelShutdownResult {
 }
 
 interface RegistryKernel {
+	readonly requiresExplicitReset?: boolean;
 	isAlive(): boolean;
 	shutdown(options?: { timeoutMs: number }): Promise<RegistryKernelShutdownResult>;
 }
@@ -91,10 +92,17 @@ interface KernelSessionRegistryDescriptor<
 	validateKernel?: (session: TSession, kernel: TKernel) => boolean;
 }
 
-interface KernelSessionRegistry<TKernel extends RegistryKernel, TOptions extends KernelSessionRegistryOptions, R> {
+interface KernelSessionRegistry<
+	TKernel extends RegistryKernel,
+	TOptions extends KernelSessionRegistryOptions,
+	R,
+	TSession extends KernelSession<TKernel>,
+> {
 	disposeAll(): Promise<void>;
 	disposeByOwner(ownerId: string, options?: DisposeByOwnerOptions): Promise<void>;
 	executeOnSession(code: string, cwd: string, options: TOptions): Promise<R>;
+	/** Acquire the session through the same startup/reset barrier, without executing a cell. */
+	acquireKernel(cwd: string, options: TOptions): Promise<{ session: TSession; kernel: TKernel }>;
 	peekLiveKernel(cwd: string, options: TOptions): TKernel | undefined;
 	/** Live kernels of every session `ownerId` holds. */
 	liveKernelsOwnedBy(ownerId: string): TKernel[];
@@ -128,7 +136,7 @@ export function createKernelSessionRegistry<
 	TSession extends KernelSession<TKernel>,
 >(
 	descriptor: KernelSessionRegistryDescriptor<TKernel, TOptions, R, TSession>,
-): KernelSessionRegistry<TKernel, TOptions, R> {
+): KernelSessionRegistry<TKernel, TOptions, R, TSession> {
 	const sessions = new Map<string, TSession>();
 	const startingSessions = new Map<string, StartingKernelSession<TSession>>();
 	const resettingSessions = new Map<string, Promise<void>>();
@@ -437,7 +445,7 @@ export function createKernelSessionRegistry<
 		return kernels;
 	}
 
-	async function executeOnSession(code: string, cwd: string, options: TOptions): Promise<R> {
+	async function acquireKernel(cwd: string, options: TOptions): Promise<{ session: TSession; kernel: TKernel }> {
 		const sessionId = options.sessionId ?? `session:${cwd}`;
 		const sessionKey = descriptor.buildSessionKey(sessionId, cwd, options);
 		if (options.bridge && !options.bridgeSessionId) {
@@ -459,6 +467,14 @@ export function createKernelSessionRegistry<
 		const kernel = await acquireLiveSessionKernel(session, cwd, options);
 		if (!isCurrent(session, kernel)) throw new descriptor.cancelledErrorClass(false);
 		throwIfCallerCancelled(options);
+		return { session, kernel };
+	}
+
+	async function executeOnSession(code: string, cwd: string, options: TOptions): Promise<R> {
+		const { session, kernel } = await acquireKernel(cwd, options);
+		if (!isCurrent(session, kernel)) throw new descriptor.cancelledErrorClass(false);
+		throwIfCallerCancelled(options);
+		const { sessionKey } = session;
 		const claimKernelRestartNotice = (): boolean => {
 			const id = kernelIdOf(kernel);
 			const previous = servedKernelIds.get(sessionKey);
@@ -479,13 +495,16 @@ export function createKernelSessionRegistry<
 			)
 				throw err;
 			if (kernel.isAlive()) throw err;
+			const next = kernel.requiresExplicitReset
+				? "Use reset: true to start a fresh kernel."
+				: "The next call will start a fresh kernel.";
 			throw new Error(
-				`${descriptor.languageLabel} kernel died during execution; completion is uncertain and the cell was not replayed. The next call will start a fresh kernel.`,
+				`${descriptor.languageLabel} kernel died during execution; completion is uncertain and the cell was not replayed. ${next}`,
 				{ cause: err },
 			);
 		}
 		return result;
 	}
 
-	return { disposeAll, disposeByOwner, executeOnSession, liveKernelsOwnedBy, peekLiveKernel };
+	return { acquireKernel, disposeAll, disposeByOwner, executeOnSession, liveKernelsOwnedBy, peekLiveKernel };
 }

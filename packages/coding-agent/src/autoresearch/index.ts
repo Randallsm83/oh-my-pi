@@ -42,6 +42,15 @@ const CLEAR_OPTIONS = [
 export const createAutoresearchExtension: ExtensionFactory = api => {
 	const runtimeStore = createRuntimeStore();
 	const dashboard = createDashboardController();
+	api.registerHibernation?.({
+		blocker(sessionId) {
+			const runtime = runtimeStore.ensure(sessionId);
+			// Rehydration resets automatic continuation and the live dashboard.
+			if (runtime.autoresearchMode || runtime.runningExperiment || runtime.dashboardExpanded) {
+				return "Autoresearch is active";
+			}
+		},
+	});
 
 	const getSessionKey = (ctx: ExtensionContext): string => ctx.sessionManager.getSessionId();
 	const getRuntime = (ctx: ExtensionContext): AutoresearchRuntime => runtimeStore.ensure(getSessionKey(ctx));

@@ -306,6 +306,8 @@ interface SessionWriterOptions {
 	onError?: (err: Error) => void;
 	/** SessionManager closes its descriptor before acknowledging a move freeze. */
 	managed?: boolean;
+	/** A restored writer must not recreate a missing journal. */
+	existingOnly?: boolean;
 }
 
 const writerRegistry = new FinalizationRegistry<{ fd: number; lease?: LeaseHandle }>(({ fd, lease }) => {
@@ -384,7 +386,7 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		const flags = options?.flags ?? "a";
 		// Ensure parent directory exists
 		const dir = path.dirname(fpath);
-		if (!fs.existsSync(dir)) {
+		if (!options?.existingOnly && !fs.existsSync(dir)) {
 			fs.mkdirSync(dir, { recursive: true });
 		}
 		const dirStat = fs.statSync(dir, { bigint: true });
@@ -392,7 +394,8 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		// Open file once, keep fd for lifetime
 		this.#fd = fs.openSync(
 			fpath,
-			SESSION_WRITE_FLAGS | (flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
+			(options?.existingOnly ? fs.constants.O_WRONLY : SESSION_WRITE_FLAGS) |
+				(flags === "w" ? fs.constants.O_TRUNC : fs.constants.O_APPEND),
 		);
 		// Register for cleanup if abandoned without close()
 		writerRegistry.register(this, { fd: this.#fd, lease }, this);

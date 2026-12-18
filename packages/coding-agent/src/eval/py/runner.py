@@ -6,8 +6,8 @@ wrapper writes typed frames back.
 Host -> wrapper:
   {"id": str, "code": str, "silent": bool?, "storeHistory": bool?}
   {"id": str, "code": str, "silent": bool?, "storeHistory": bool?, "cwd": str?, "filename": str?, "env": dict?}
-  {"type": "tool", "id": str, "op": "describe", "names": [str]}
-  {"type": "tool", "id": str, "op": "call", "name": str, "args": dict}
+  {"type": "tool", "id": str, "op": "describe", "names": [str], "env": dict?}
+  {"type": "tool", "id": str, "op": "call", "name": str, "args": dict, "env": dict?}
   {"type": "tool_cancel", "id": str}              # caller gave up: cancel an async tool call
   {"type": "memory", "id": str, "releaseAbove": int?}  # measure; above releaseAbove and idle, release first
   {"type": "interrupt", "id": str}                # interrupt this cell; a SIGINT follows
@@ -235,6 +235,9 @@ class _RunnerState:
 
 _CURRENT_RID: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "omp_current_rid", default=None
+)
+_TOOL_ENV: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "omp_tool_env", default=None
 )
 _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS: contextvars.ContextVar[set[int] | None] = (
     contextvars.ContextVar(
@@ -1869,6 +1872,7 @@ def _install_builtins(ns: dict) -> None:
     # Plain threads (ThreadPoolExecutor) do not inherit the ContextVar: fall back
     # to the request currently executing, the same target fd-1 capture uses.
     ns["__omp_current_run_id__"] = lambda: _CURRENT_RID.get() or _STATE.capture_rid
+    ns["__omp_current_tool_env__"] = _TOOL_ENV.get
 
 
 _install_builtins(_STATE.user_ns)
@@ -2606,6 +2610,10 @@ def _handle_tool_request(req: dict) -> None:
     """Describe or invoke a kernel-defined tool on a dedicated runner thread."""
     rid = str(req.get("id"))
     token = _CURRENT_RID.set(rid)
+    # A restored tool can run before the first new cell. Never change process-wide
+    # credentials from a tool thread while another request is running.
+    env = req.get("env")
+    env_token = _TOOL_ENV.set(env if isinstance(env, dict) else None)
     status = "ok"
     _emit({"type": "started", "id": rid})
     try:
@@ -2647,6 +2655,7 @@ def _handle_tool_request(req: dict) -> None:
             }
         )
         _CURRENT_RID.reset(token)
+        _TOOL_ENV.reset(env_token)
 
 
 # ---------------------------------------------------------------------------

@@ -401,9 +401,13 @@ if "__omp_prelude_loaded__" not in globals():
         return current
 
     def _tool_proxy_from_env() -> tuple[str, str, str]:
-        base = os.environ.get("PI_TOOL_BRIDGE_URL")
-        token = os.environ.get("PI_TOOL_BRIDGE_TOKEN")
-        session = os.environ.get("PI_TOOL_BRIDGE_SESSION")
+        getter = globals().get("__omp_current_tool_env__")
+        env = getter() if callable(getter) else None
+        if env is None:
+            env = os.environ
+        base = env.get("PI_TOOL_BRIDGE_URL")
+        token = env.get("PI_TOOL_BRIDGE_TOKEN")
+        session = env.get("PI_TOOL_BRIDGE_SESSION")
         if not base or not token or not session:
             raise RuntimeError("tool bridge is unavailable in this kernel")
         return (base.rstrip("/"), token, session)

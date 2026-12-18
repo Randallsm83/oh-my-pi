@@ -16,6 +16,10 @@ export function registerComputerController(ownerId: string | undefined, controll
 	};
 }
 
+export function hasComputerSessions(): boolean {
+	return ownedSupervisors.size > 0;
+}
+
 /** Revoke task-scoped foreground ownership without resetting frames or the worker. */
 export async function revokeComputerControlForOwner(ownerId: string | undefined): Promise<void> {
 	if (!ownerId) return;

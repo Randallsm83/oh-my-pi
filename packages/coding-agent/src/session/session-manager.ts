@@ -31,6 +31,7 @@ import {
 	toError,
 	withLoopPhase,
 } from "@oh-my-pi/pi-utils";
+import { type Checkpoint, isParking } from "../hibernate/link";
 import { isTaskToolDetails } from "../task/task-details";
 import { isUserRequestEntry } from "./transcript/transcript-entry";
 import { sessionHeaderFromPrefix } from "./session-header-id";
@@ -1526,6 +1527,40 @@ export class SessionManager {
 		return managers;
 	}
 
+	/** A wake replays the physical tail, not an in-memory tree selection. */
+	journalCheckpoint(): Checkpoint {
+		this.#moveWriter.assertWritable();
+		const file = this.#sessionFile;
+		if (
+			!file ||
+			!this.#persist ||
+			this.#released ||
+			customSessionStorage(this.#storage) ||
+			!this.#fileIsCurrent ||
+			this.#rewriteRequired ||
+			this.#diskFailure ||
+			this.#loadedMalformedRecords ||
+			this.#atomicEntryBatch ||
+			this.#sessionFileRelocating ||
+			this.#switchClaims.size
+		) {
+			throw new Error("Session journal is not ready for hibernation");
+		}
+		if (this.#header.cwd !== this.#cwd || this.#storage.statSync(file).size !== this.#expectedDiskSize)
+			throw new Error("Session journal or working directory changed");
+		const last = this.#entries.at(-1);
+		const leaf = this.#index.leafId();
+		if (leaf !== (last ? sessionEntryLeafId(last) : null))
+			throw new Error("Current branch selection is not recorded in the journal");
+		return { id: this.#sessionId, file, cwd: this.#cwd, leaf };
+	}
+
+	/** Take both transferred references before the temporary handoff handles are released. */
+	attachParkedJournal(): void {
+		if (this.#sessionOwnedElsewhere()) throw new Error("Another writer owns the parked journal");
+		this.#appendWriter(true);
+	}
+
 	async freezeProjectJournal(): Promise<void> {
 		if (this.#sessionFileRelocating || this.#switchClaims.size) {
 			throw new Error(`Session ${this.#sessionId} has a filesystem operation in progress`);
@@ -2092,7 +2127,7 @@ export class SessionManager {
 		this.#recordFullRewrite(body.bytes);
 	}
 
-	#appendWriter(): SessionStorageWriter {
+	#appendWriter(existingOnly = false): SessionStorageWriter {
 		if (!this.#sessionFile) throw new Error("Cannot open a session writer before a session file exists");
 
 		if (this.#writer?.isOpen()) return this.#writer;
@@ -2100,6 +2135,7 @@ export class SessionManager {
 		this.#writer = this.#storage.openWriter(this.#sessionFile, {
 			flags: "a",
 			managed: true,
+			existingOnly,
 			onError: err => this.#noteDiskFailure(err),
 		});
 		return this.#writer;
@@ -2815,6 +2851,7 @@ export class SessionManager {
 	}
 
 	#setLeaf(id: string | null): void {
+		if (isParking()) throw new Error("Cannot change branches during journal handoff");
 		this.#index.setLeaf(id);
 		const batch = this.#atomicEntryBatch;
 		if (batch && !batch.collecting) {
@@ -3969,7 +4006,7 @@ export class SessionManager {
 	 * handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
-		if (!this.#draftOnlySessionCleanupArmed) return;
+		if (!this.#draftOnlySessionCleanupArmed || isParking()) return;
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile || !this.#storage.existsSync(sessionFile)) {
 			this.#draftOnlySessionCleanupArmed = false;

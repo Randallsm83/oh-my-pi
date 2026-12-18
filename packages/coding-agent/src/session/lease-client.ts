@@ -8,6 +8,8 @@ import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
 import { daemonDir, daemonEndpoint, moduleStateDir } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_RECOVERY_TIMEOUT_MS, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
+import { isParking } from "../hibernate/link";
+import type { JournalOffer } from "./lease-handoff";
 import { hasLeaseReservations, leaseOwnerPath } from "./lease-recovery";
 import type * as LiveProjectMove from "./live-project-move";
 import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
@@ -16,6 +18,7 @@ export type LeaseRequest =
 	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo } }
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
+	| { method: "offerJournal" | "cancelJournal" | "takeJournal"; params: JournalOffer }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
 export type LeaseReply = { result: boolean | boolean[] | null | undefined } | { error: string };
 export type LeaseWorkerInput =
@@ -122,7 +125,7 @@ class LeaseBridge {
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
 		Atomics.store(this.#state, 2, 0);
 		this.assertConnected();
-		if (request.method === "claim" && !this.#owner) {
+		if ((request.method === "claim" || request.method === "takeJournal") && !this.#owner) {
 			if (process.platform !== "win32")
 				fs.mkdirSync(moduleStateDir(SESSION_LEASES_KIND), { recursive: true, mode: 0o700 });
 			this.#owner = FileLock.tryAcquire(this.#ownerPath);
@@ -181,6 +184,7 @@ interface HeldLease {
 	share: boolean;
 	refs: number;
 	rawHolders: number;
+	handingOff?: boolean;
 	error?: Error;
 }
 const heldKeys = new Map<string, HeldLease>();
@@ -256,9 +260,11 @@ export function claimLease(
 	key: string,
 	{ share, session, managed }: { share: boolean; session?: SessionOwnerInfo; managed?: boolean },
 ): LeaseHandle | null {
+	if (isParking()) throw new Error("Cannot claim a journal during hibernation teardown");
 	assertProfile(profile);
 	let held = heldKeys.get(key);
 	if (held) {
+		if (held.handingOff) throw new Error("Journal lease is being transferred");
 		if (!share || !held.share || held.profile !== profile) return null;
 		held.client?.assertConnected();
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
@@ -279,11 +285,16 @@ export function claimLease(
 	}
 	const raw = session !== undefined && !managed;
 	if (raw) held.rawHolders++;
-	const claim = held;
+	return leaseHandle(held, raw);
+}
+
+function leaseHandle(claim: HeldLease, raw: boolean): LeaseHandle {
+	const { key, profile } = claim;
 	let released = false;
 	return {
 		assertHeld: () => {
 			assertProfile(profile);
+			if (claim.handingOff && !claim.session) throw new Error("Journal publisher is being transferred");
 			claim.client?.assertConnected();
 		},
 		release: () => {
@@ -310,12 +321,79 @@ export function claimLease(
 	};
 }
 
+/** Pin the publish key independently of the descriptor, which closes before the final park check. */
+export function offerJournalLease(offer: JournalOffer): (cancel: boolean) => void {
+	const { profile, id, publish } = offer;
+	const held = heldKeys.get(`session:${id}`);
+	const client = held?.client;
+	if (!client || !held?.session || held.profile !== profile || held.refs !== 1 || held.rawHolders) {
+		throw new Error("Hibernation requires an exclusive, online daemon journal lease");
+	}
+	const key = `publish:${publish}`;
+	const pin = claimLease(profile, key, { share: true, managed: true });
+	if (!pin) throw new Error("Another writer holds the journal publish lease");
+	const writer = heldKeys.get(key)!;
+	try {
+		if (writer.client !== client || client.request({ method: "offerJournal", params: offer }) !== true)
+			throw new Error("Daemon cannot retain this session journal");
+	} catch (error) {
+		pin.release();
+		throw error;
+	}
+	held.handingOff = true;
+	writer.handingOff = true;
+	return cancel => {
+		try {
+			if (cancel && client.request({ method: "cancelJournal", params: offer }) !== true)
+				throw new Error("Daemon did not confirm journal ownership");
+		} catch (error) {
+			// The transfer may have committed without an ACK. Never resume writing under a stale local handle.
+			failEnrollment(held, error);
+			throw error;
+		} finally {
+			if (cancel) {
+				held.handingOff = false;
+				writer.handingOff = false;
+			}
+			pin.release();
+		}
+	};
+}
+
+/** Make the transferred pair available to the manager's ordinary refcounted claim/open paths. */
+export function takeJournalLease(offer: JournalOffer, attach: () => void): void {
+	const { profile, id, file, cwd, directories, publish } = offer;
+	const key = `session:${id}`;
+	const publication = `publish:${publish}`;
+	assertProfile(profile);
+	if (heldKeys.has(key) || heldKeys.has(publication)) throw new Error("Journal already has a local writer");
+	const client = bridge();
+	if (!client || client.request({ method: "takeJournal", params: offer }) !== true)
+		throw new Error("Daemon did not transfer the parked journal");
+	const writer = { key: publication, profile, client, refs: 1, rawHolders: 0, share: true };
+	const session = { ...writer, key, session: { id, file, cwd, directories } };
+	heldKeys.set(key, session);
+	heldKeys.set(publication, writer);
+	const owner = leaseHandle(session, false);
+	const pin = leaseHandle(writer, false);
+	try {
+		attach();
+	} finally {
+		try {
+			pin.release();
+		} finally {
+			owner.release();
+		}
+	}
+}
+
 /** Update an existing writer's identity without dropping its ownership or acquiring another reference. */
 export function updateSessionOwner(profile: string, session: SessionOwnerInfo): void {
 	assertProfile(profile);
 	const key = `session:${session.id}`;
 	const held = heldKeys.get(key);
 	if (!held?.session || held.profile !== profile) throw new Error(`No ownership claim on ${session.id}`);
+	if (held.handingOff) throw new Error("Journal lease is being transferred");
 	if (!held.client) {
 		const client = bridge();
 		if (client) {

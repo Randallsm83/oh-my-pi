@@ -16,8 +16,12 @@ export function registerComputerController(ownerId: string | undefined, controll
 	};
 }
 
+/** Every session with computer use enabled registers a controller; only one with a desktop session holds state. */
 export function hasComputerSessions(): boolean {
-	return ownedSupervisors.size > 0;
+	for (const controllers of ownedSupervisors.values()) {
+		for (const controller of controllers) if (controller.hasSession?.() !== false) return true;
+	}
+	return false;
 }
 
 /** Revoke task control; a completed turn may leave its already-presented annotation visible. */

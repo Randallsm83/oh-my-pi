@@ -33,6 +33,7 @@ import {
 	ComputerSupervisor,
 	type ComputerWorkerHandle,
 	endComputerTurnForOwner,
+	hasComputerSessions,
 	registerComputerController,
 	resumeComputerUseForOwner,
 } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
@@ -3010,6 +3011,17 @@ describe("expanded computer APIs", () => {
 			expect(await controlState(host)).toEqual({ active: false });
 		},
 	);
+
+	it("keeps a tab awake for hibernation only while a desktop session exists", async () => {
+		const host = supervisor(() => liveWorker(new FakeNativeSession()));
+		cleanups.push(registerComputerController(crypto.randomUUID(), host));
+		expect(host.hasSession()).toBe(false);
+		await host.run("return 1", 2_000, snapshot());
+		expect(host.hasSession()).toBe(true);
+		expect(hasComputerSessions()).toBe(true);
+		await host.reset();
+		expect(host.hasSession()).toBe(false);
+	});
 
 	it("denies headless control and ignores a late yes after cancellation", async () => {
 		const native = new FakeNativeSession();

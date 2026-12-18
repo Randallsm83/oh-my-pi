@@ -64,21 +64,32 @@ async function reloadTypeScriptProjectsAfterCreate(
 			}
 			if (!client) return;
 			if (!supportsTsserverRequest(client.serverCapabilities)) return;
+			const options = { executionTarget: 0, isAsync: false, lowPriority: false };
+			// tsserver before 5.6 never answers `reloadProjects`, and typescript-language-server forwards
+			// nothing else while it waits for an answer. Send the reload without waiting on it: tsserver
+			// handles requests in order, so the answer to `status` arrives once the reload has run.
+			try {
+				await sendRequest(
+					client,
+					"workspace/executeCommand",
+					{
+						command: TSSERVER_REQUEST_COMMAND,
+						arguments: ["reloadProjects", {}, { ...options, expectsResult: false }],
+					},
+					signal,
+				);
+			} catch {
+				// typescript-language-server 5.2 forwards the request, then fails on the reply it was told not to await.
+				signal?.throwIfAborted();
+			}
 			const response = await sendRequest(
 				client,
 				"workspace/executeCommand",
-				{
-					command: TSSERVER_REQUEST_COMMAND,
-					arguments: [
-						"reloadProjects",
-						{},
-						{ executionTarget: 0, expectsResult: true, isAsync: false, lowPriority: false },
-					],
-				},
+				{ command: TSSERVER_REQUEST_COMMAND, arguments: ["status", {}, { ...options, expectsResult: true }] },
 				signal,
 			);
 			if (isRecord(response) && response.success === false) {
-				throw new Error("typescript-language-server rejected reloadProjects after a file create");
+				throw new Error("typescript-language-server could not confirm the project reload after a file create");
 			}
 		}),
 	);

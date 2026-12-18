@@ -51,6 +51,7 @@ interface FakeState {
 	open: Record<string, string>;
 	closed: string[];
 	requestIds: Array<string | number>;
+	commands: number;
 	env: { mark: string | null; daemonDir: string | null };
 }
 
@@ -376,6 +377,78 @@ describe("daemon lsp module", () => {
 		await second.request("fake/drain", {});
 		expect((await first.state()).open).toEqual({ [uri]: "left" });
 		expect(first.messages.some(m => m.id === 50)).toBe(false);
+	});
+
+	test("a cancelled command the server never answers stops holding back other clients' commands", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const peer = await connect(client, server);
+		await Promise.all([first.initialize(), peer.initialize()]);
+		first.send(
+			encodeMessageFrame({ jsonrpc: "2.0", id: 50, method: "workspace/executeCommand", params: { hold: true } }),
+		);
+		await first.state();
+		first.notify("$/cancelRequest", { id: 50 });
+		peer.send(encodeMessageFrame({ jsonrpc: "2.0", id: 60, method: "workspace/executeCommand", params: {} }));
+		// The peer's request queues behind its command, and is answered once the command went out.
+		expect((await peer.state()).commands).toBe(2);
+	});
+
+	test("opening a file a peer holds asks the server again once the cached report is gone", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const first = await connect(client, server);
+		const second = await connect(client, server);
+		await Promise.all([first.initialize(), second.initialize()]);
+		const uri = "file:///held.ts";
+		const document = { uri, languageId: "typescript", version: 1, text: "same" };
+		const other = "file:///other.ts";
+		first.notify("textDocument/didOpen", { textDocument: document });
+		first.notify("textDocument/didOpen", { textDocument: { ...document, uri: other, text: "before" } });
+		await first.request("fake/publish", { textDocument: { uri } });
+		first.notify("textDocument/didChange", {
+			textDocument: { uri: other, version: 2 },
+			contentChanges: [{ text: "after" }],
+		});
+		await first.state();
+		second.notify("textDocument/didOpen", { textDocument: document });
+		// typescript-language-server reports a clean file only when it is opened.
+		expect(await second.state()).toMatchObject({ open: { [uri]: "same" }, closed: [uri] });
+	});
+
+	test("a report reaches a session whose queued change is for another file", async () => {
+		const client = await daemon();
+		const server = serverParams({ typescript: { settings: {}, watchFiles: true } });
+		const session = await connect(client, server);
+		const peer = await connect(client, server);
+		await Promise.all([session.initialize(), peer.initialize()]);
+		const shared = { uri: "file:///shared.ts", languageId: "typescript", version: 1, text: "same" };
+		const own = "file:///own.ts";
+		peer.notify("textDocument/didOpen", { textDocument: shared });
+		session.notify("textDocument/didOpen", { textDocument: shared });
+		session.notify("textDocument/didOpen", { textDocument: { ...shared, uri: own, text: "before" } });
+		await session.state();
+		peer.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: true });
+		await peer.state();
+		session.notify("textDocument/didChange", {
+			textDocument: { uri: own, version: 2 },
+			contentChanges: [{ text: "after" }],
+		});
+		// Held back: the peer's wait reads the shared file's current text.
+		session.notify("textDocument/didChange", {
+			textDocument: { uri: shared.uri, version: 2 },
+			contentChanges: [{ text: "mine" }],
+		});
+		await waitFor(async () => (await peer.state()).open[own] === "after", "the session's first change");
+		await peer.request("fake/publish", { textDocument: { uri: own } });
+		const report = await waitFor(
+			() => session.messages.find(m => m.method === "textDocument/publishDiagnostics"),
+			"the report for the session's own file",
+		);
+		expect(report.params).toMatchObject({ uri: own, diagnostics: [{ message: "after" }] });
+		peer.notify(MUX_DIAGNOSTIC_WAIT_METHOD, { active: false });
+		expect((await session.state()).open[shared.uri]).toBe("mine");
 	});
 
 	test("a TypeScript session disconnecting mid-request frees the server and drops its late reply", async () => {

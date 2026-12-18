@@ -4,7 +4,7 @@
  * private methods:
  *
  * - `fake/state` (request): pid, ppid, initialize count, open texts by URI, closed URIs,
- *   every request id it received, and the `FAKE_LS_MARK` / `OMP_DAEMON_DIR`
+ *   the number of commands and every request id it received, and the `FAKE_LS_MARK` / `OMP_DAEMON_DIR`
  *   values of its own environment.
  * - `fake/echo` (request, `{ value, hold? }`): answers `{ value }`; with `hold`
  *   the answer waits for a `fake/release` notification.
@@ -38,6 +38,7 @@ const requestIds: Array<string | number> = [];
 const held: Array<() => void> = [];
 const drains: Array<() => void> = [];
 let commandId: string | number | undefined;
+let commandCount = 0;
 
 function frame(message: unknown): Buffer {
 	const body = Buffer.from(JSON.stringify(message), "utf8");
@@ -116,6 +117,7 @@ async function handle(message: Message): Promise<void> {
 				open: Object.fromEntries(openDocuments),
 				closed: closedDocuments,
 				requestIds,
+				commands: commandCount,
 				env: {
 					mark: process.env.FAKE_LS_MARK ?? null,
 					daemonDir: process.env.OMP_DAEMON_DIR ?? null,
@@ -123,7 +125,9 @@ async function handle(message: Message): Promise<void> {
 			});
 			return;
 		case "workspace/executeCommand":
-			commandId = id;
+			commandCount++;
+			// `hold` models tsserver before 5.6 on `reloadProjects`: no answer, cancelled or not.
+			if (params.hold !== true) commandId = id;
 			return;
 		case "fake/publish": {
 			const uri = params.textDocument?.uri;

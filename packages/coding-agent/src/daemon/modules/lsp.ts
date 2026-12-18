@@ -56,6 +56,8 @@ const KILL_GRACE_MS = 2_000;
 const EXITED_LINK_CLOSE_MS = 2_000;
 /** How long an acquired instance key stays reserved for the attach that follows. */
 const RESERVATION_MS = 30_000;
+/** How long a cancelled command the server has not answered keeps other clients' commands waiting. */
+const ABANDONED_COMMAND_MS = 5_000;
 
 const LSP_POLICY: UnitPolicy = {
 	hold: "leases",
@@ -71,6 +73,8 @@ interface ForwardedRequest {
 	session?: Session;
 	originalId?: LspJsonRpcId;
 	exclusive?: boolean;
+	/** A command its sender cancelled: an edit it sends late has no owner. */
+	abandoned?: boolean;
 	initialize?: boolean;
 	resolveInternal?: () => void;
 }
@@ -304,7 +308,7 @@ class LspServerUnit implements ModuleUnit {
 	#retired = false;
 	/** Current server versions; two clients can send different text with the same version. */
 	readonly #documents = new Map<string, number>();
-	readonly #diagnostics = new Map<string, DiagnosticsParams>();
+	readonly #diagnostics = new EquivalentUriMap<DiagnosticsParams>();
 	#registrations: RegistrationBatch[] = [];
 	readonly #progress = new Map<string | number, ProgressParams>();
 	readonly #pending = new Map<LspJsonRpcId, ForwardedRequest>();
@@ -758,10 +762,11 @@ class LspServerUnit implements ModuleUnit {
 						const document = FullDocument(params.textDocument);
 						if (document instanceof type.errors) return;
 						session.documents.set(document.uri, document);
-						if (this.#current(document)) {
-							const report = this.#diagnostics.get(document.uri);
-							if (report) this.#sendDiagnostics(session, document, report);
+						const report = this.#current(document) ? this.#diagnostics.get(document.uri) : undefined;
+						if (report) {
+							this.#sendDiagnostics(session, document, report);
 						} else {
+							// Different text, or nothing to replay: the server reports a clean file only when it is opened.
 							this.#closeDocument(document.uri);
 							this.#openDocument(document);
 						}
@@ -866,9 +871,19 @@ class LspServerUnit implements ModuleUnit {
 
 	#cancelRequest(id: LspJsonRpcId): void {
 		this.#writeServer({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id } });
+		if (!this.#pending.get(id)?.exclusive) {
+			this.#pending.delete(id);
+			return;
+		}
 		// A late reply is dropped either way; a command's entry stays to disown its late edits.
-		if (this.#pending.get(id)?.exclusive) this.#pending.set(id, { exclusive: true });
-		else this.#pending.delete(id);
+		const abandoned: ForwardedRequest = { exclusive: true, abandoned: true };
+		this.#pending.set(id, abandoned);
+		// tsserver may never answer. After the grace only the edits stay disowned.
+		setTimeout(() => {
+			if (this.#pending.get(id) !== abandoned) return;
+			abandoned.exclusive = false;
+			this.#drainWaiting();
+		}, ABANDONED_COMMAND_MS).unref();
 	}
 
 	#initialize(session: Session, message: LspJsonRpcRequest): void {
@@ -900,7 +915,10 @@ class LspServerUnit implements ModuleUnit {
 					[...session.workspaceFolders.keys()].map(folderUri => uriToFile(folderUri)),
 				),
 			],
-			send: changes => this.#writeServer({ jsonrpc: "2.0", method: WATCHED_FILES_METHOD, params: { changes } }),
+			send: changes => {
+				this.#writeServer({ jsonrpc: "2.0", method: WATCHED_FILES_METHOD, params: { changes } });
+				if (this.#typescript) this.#diagnostics.clear();
+			},
 		});
 	}
 
@@ -984,8 +1002,19 @@ class LspServerUnit implements ModuleUnit {
 				this.#diagnostics.set(source.uri, params);
 				for (const session of this.#sessions) {
 					const target = session.documents.get(source.uri);
-					// A queued change means the client already moved past the text this report describes.
-					if (!target || this.#waiting.has(session) || !this.#current(target)) continue;
+					if (!target || !this.#current(target)) continue;
+					// A queued notification for this document means the client moved past the reported text.
+					const queued = this.#waiting
+						.get(session)
+						?.some(
+							item =>
+								!hasRequestId(item) &&
+								isRecord(item.params) &&
+								isRecord(item.params.textDocument) &&
+								typeof item.params.textDocument.uri === "string" &&
+								session.documents.get(item.params.textDocument.uri) === target,
+						);
+					if (queued) continue;
 					this.#sendDiagnostics(session, target, params);
 				}
 				return;
@@ -1083,11 +1112,16 @@ class LspServerUnit implements ModuleUnit {
 			return;
 		}
 		if (message.method === "workspace/applyEdit" && this.#typescript) {
+			let abandoned = false;
+			let owned = false;
 			for (const pending of this.#pending.values()) {
-				if (pending.exclusive && !pending.session) {
-					this.#writeServer(rpcError(message.id, -32800, "command cancelled"));
-					return;
-				}
+				if (pending.abandoned) abandoned = true;
+				else if (pending.exclusive) owned = true;
+			}
+			// With no running command, the edit can only come from one its sender gave up on.
+			if (abandoned && !owned) {
+				this.#writeServer(rpcError(message.id, -32800, "command cancelled"));
+				return;
 			}
 		}
 		// A queued client isn't the owner of a server-initiated edit.

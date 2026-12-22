@@ -623,7 +623,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		const earlier = earlierCalls(
 			context,
 			signal,
-			fileWriteOrder(this.touchedFiles({ path: rawPath }), context?.toolCall),
+			fileWriteOrder(() => this.touchedFiles({ path: rawPath }), context?.toolCall),
 		);
 		if (earlier) await earlier;
 		// Downstream decisions must see one target: unwrap a pasted `[path#TAG]` header, peel a read selector,

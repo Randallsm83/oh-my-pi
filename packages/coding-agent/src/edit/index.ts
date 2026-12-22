@@ -804,7 +804,11 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		// After the batch's earlier commands and its earlier calls on these files (or on files they cannot name);
 		// edits to other files run alongside. The batch's last edit/write waits for all the others first: its LSP
 		// flush covers their files.
-		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
+		const earlier = earlierCalls(
+			context,
+			signal,
+			fileWriteOrder(() => this.touchedFiles(params), context?.toolCall),
+		);
 		if (earlier) await earlier;
 		if (this.#magic && "input" in params) {
 			return runMagicEdit({

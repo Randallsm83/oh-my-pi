@@ -67,6 +67,32 @@ declare module "*.generated.js" {
 	export default content;
 }
 
+// Bun loads these eval scripts as source text, not as executable modules.
+declare module "*/prelude.js" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/eval-namespace.js" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_preload.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_touch.cjs" {
+	const content: string;
+	export default content;
+}
+
+declare module "*/_omp_touch_worker.cjs" {
+	const content: string;
+	export default content;
+}
+
 // axe-core's minified browser build, imported as text by the browser a11y audit
 // (coding-agent src/tools/browser/a11y/audit.ts) and evaluated inside the page.
 declare module "axe-core/axe.min.js" {

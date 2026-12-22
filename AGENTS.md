@@ -10,6 +10,7 @@
   - The WezTerm `OMP_TITLE` user var, and `OMP_AGENT_SHELL=1` exported in PTY shells.
   - A running user `!` command owns the keyboard: Esc reaches the program, Ctrl+] cancels, pastes are bracketed only on request, and interactive runs have no tool deadline. Code: `src/modes/controllers/command-controller.ts`, `src/ui/transcript/exec-run.tsx`, `src/exec/bash-executor.ts`.
   - `excludePathPrefixes` on path-scoped setting arrays (`skills.ignoredSkills`, `ttsr.disabledRules`).
+  - Marketplace upgrades: when the catalog omits `version`, compare full Git commit pins, not manifest versions. Replace installed entries in place: registry order determines which plugin owns a shared skill name. See [marketplace updates](docs/marketplace.md#updates-removal-and-scope) and `packages/coding-agent/test/marketplace/manager.test.ts`.
   - Advisor notes delivered mid-run.
   - Stats attribution for mounted tools: `xd://` device calls in sessions recorded before upstream 19.1.0, and tool commands run inside a `bash` line since then (read from the result's `details.toolCommands`). Code: `packages/stats/src/parser.ts`, `packages/stats/src/db.ts`.
   - On Windows, isolated tasks and `/wt` pass the physical source path to ovnfs. Use `checkoutSource` (`src/ovnfs/checkouts.ts:35`): Bun's `realpathSync` can keep a volume mount alias that ovnfs cannot open. Task checkout and initial capture must use the same path (`src/task/ovnfs.ts (253-259)`, `src/worktree/ovnfs.ts:117`).

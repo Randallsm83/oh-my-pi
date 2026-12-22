@@ -979,18 +979,21 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		color: colorOutput,
 	});
 	if (usePty) commandEnv = buildUserShellPtyEnv(shellEnv, commandEnv);
-	scopeShellEnv(commandEnv, useExternalUserShell ? shell : undefined, preflight.env);
 	// The per-command env is applied as OVERRIDES on top of the parent process
 	// env, so it can add a variable but never remove one omp itself inherited: a
 	// NO_COLOR in omp's own environment would survive and silently defeat
 	// `bash.color`. Drop it in-shell — only when it is actually present, so the
 	// common case prepends nothing. A bare `cd` in the persistent shell is left
 	// alone; it has no output to colorize.
-	const dropInheritedNoColor =
-		colorOutput === true && Bun.env.NO_COLOR !== undefined && !isCmdShell(shell) && !runCdInPersistentShell;
-	const colorCommand = dropInheritedNoColor
-		? `${shellBasename(shell).includes("fish") ? "set -e NO_COLOR" : "unset NO_COLOR"}; ${preflight.command}`
-		: preflight.command;
+	const inheritedNoColor = Bun.env.NO_COLOR;
+	let colorCommand = preflight.command;
+	if (colorOutput && inheritedNoColor !== undefined && !runCdInPersistentShell) {
+		// Restore the embedded shell's inherited value after the run so our unset doesn't block hibernation.
+		if (!useExternalUserShell) commandEnv.NO_COLOR = inheritedNoColor;
+		const fish = useExternalUserShell && shellBasename(shell).includes("fish");
+		colorCommand = `${fish ? "set -e NO_COLOR" : "unset NO_COLOR"}; ${colorCommand}`;
+	}
+	scopeShellEnv(commandEnv, useExternalUserShell ? shell : undefined, preflight.env);
 	// Never wrap in cmd.exe: it is only the Windows no-bash fallback for spawn
 	// paths, and the embedded shell runs the POSIX line better directly.
 	const finalCommand = useExternalUserShell ? buildUserShellCommand(shell, args, colorCommand) : colorCommand;

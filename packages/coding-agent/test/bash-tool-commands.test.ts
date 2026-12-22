@@ -117,7 +117,7 @@ async function checkShellHibernation() {
 	// Hibernation checks every shell in the process, including those owned by other test files.
 	if (!Bun.env.OMP_PARK_TEST_CHILD) {
 		const child = Bun.spawnSync([process.execPath, "test", import.meta.path, "-t", parkTest], {
-			env: { ...Bun.env, OMP_PARK_TEST_CHILD: "1" },
+			env: { ...Bun.env, OMP_PARK_TEST_CHILD: "1", NO_COLOR: "1" },
 			timeout: 20_000,
 		});
 		const output = Bun.stripANSI(child.stderr.toString());
@@ -125,9 +125,15 @@ async function checkShellHibernation() {
 		expect(output).toContain("1 pass");
 		return;
 	}
-	const session = bashSession([flagTool("probe")], { settings: Settings.isolated({ "bash.userShell": true }) });
+	const settings = await Settings.init({
+		inMemory: true,
+		cwd,
+		overrides: { "bash.userShell": true, "bash.color": true },
+	});
+	const session = bashSession([flagTool("probe")], { settings });
 	const tool = new BashTool(session);
-	expect((await run(tool, "probe --flag one; probe --flag two | cat")).text).toContain("probe:two");
+	const query = await run(tool, "probe --flag one; [[ ! -v NO_COLOR ]] && probe --flag two | cat");
+	expect(query.text).toContain("probe:two");
 	expect(hasResidentShell()).toBe(false);
 	expect((await run(tool, "cd .. && probe --flag parent")).text).toContain("probe:parent");
 	expect(hasResidentShell()).toBe(false);

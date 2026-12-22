@@ -107,6 +107,7 @@ export async function superviseIdle(launch: Launch, launcher: string, idleMs: nu
 		if (error) {
 			ready?.reject(error);
 			ready = undefined;
+			process.stdout.write("\x1b[?2004h");
 			process.stderr.write(
 				`\r\nResume failed: ${String(error)}. Still parked; type to retry or Ctrl+D to close.\r\n`,
 			);

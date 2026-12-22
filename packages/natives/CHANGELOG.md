@@ -5,6 +5,7 @@
 ### Added
 
 - Shell sessions and PTYs now exclude inherited variables named in `OMP_SHELL_PRIVATE_ENV` before applying per-command overrides.
+- `Shell.hasPersistentState()` reports whether a fresh shell would lose session state or jobs.
 
 ## [19.8.9] - 2026-12-22
 

@@ -295,6 +295,10 @@ struct ChildrenState {
 }
 
 impl Children {
+	pub(crate) fn has_held_processes(&self) -> bool {
+		!self.0.pids.lock().is_empty()
+	}
+
 	/// Pids of the live externals spawned by the run in flight, in spawn
 	/// order; empty while no run is in flight.
 	pub fn pids(&self) -> Vec<i32> {
@@ -376,9 +380,11 @@ pub struct LatestImage {
 /// The state behind a [`LatestImage`].
 struct Latest {
 	/// The published state with the queued merges applied.
-	image:  Image,
+	image:        Image,
 	/// Adopted fork changes the driver has yet to write into the session.
-	merges: Vec<Merge>,
+	merges:       Vec<Merge>,
+	resources:    bool,
+	injected_cwd: Option<BString>,
 }
 
 impl LatestImage {
@@ -386,6 +392,38 @@ impl LatestImage {
 	/// adopted since: while a command runs, the state it started from.
 	pub fn get(&self) -> Image {
 		self.slot.lock().image.clone()
+	}
+
+	/// Compare only at idle, after per-command environment overrides have been
+	/// restored.
+	pub(crate) fn has_persistent_state(&self, initial: &Image) -> bool {
+		let latest = self.slot.lock();
+		if latest.resources {
+			return true;
+		}
+		// Root-only records are not part of the fork image.
+		let store = &latest.image.0;
+		let changed = |key| store.record(Key::Misc(key)) != initial.0.record(Key::Misc(key));
+		if changed(MiscKey::Rlimits) || changed(MiscKey::Getopts) || changed(MiscKey::Mode) {
+			return true;
+		}
+		// A host-supplied working directory is replayable, a shell change is not.
+		let cwd = store.record(Key::Misc(MiscKey::Cwd));
+		if cwd != initial.0.record(Key::Misc(MiscKey::Cwd))
+			&& !matches!(cwd, Some(Record::Misc(dir)) if Some(dir) == latest.injected_cwd.as_ref())
+		{
+			return true;
+		}
+		let changes = store.image().diff(initial.0.image());
+		changes.changes().any(|(key, record)| match key {
+			Key::Var(name) if name.as_bytes() == b"PWD" => !matches!(
+				record,
+				Some(Record::Var(var)) if var.attrs == crate::bash::Attrs::EXPORT
+					&& matches!(&var.value, crate::bash::VarValue::Str(dir) if Some(dir) == latest.injected_cwd.as_ref())
+			),
+			Key::Var(_) | Key::DirStack | Key::Misc(MiscKey::ZshRlimits) => true,
+			_ => carried(key),
+		})
 	}
 
 	/// Carry what a fork of this session changed, from `base` (the image it
@@ -422,14 +460,24 @@ impl LatestImage {
 	}
 
 	fn new(store: &MemStore, waker: Waker) -> Self {
-		let latest = Latest { image: Image(Arc::new(store.clone())), merges: Vec::new() };
+		let latest = Latest {
+			image:        Image(Arc::new(store.clone())),
+			merges:       Vec::new(),
+			resources:    false,
+			injected_cwd: None,
+		};
 		Self { slot: Arc::new(Mutex::new(latest)), waker }
 	}
 
 	/// Write the adopted changes into `store` and publish it: a command
 	/// boundary.
-	fn publish(&self, store: &mut MemStore) {
-		self.slot.lock().publish(store);
+	fn publish(&self, store: &mut MemStore, resources: bool, cwd: Option<BString>) {
+		let mut latest = self.slot.lock();
+		latest.resources = resources;
+		if cwd.is_some() {
+			latest.injected_cwd = cwd;
+		}
+		latest.publish(store);
 	}
 
 	/// [`Self::publish`] when changes were adopted since the last boundary
@@ -1127,6 +1175,7 @@ impl Driver {
 			.iter()
 			.map(|(name, _)| (name.clone(), self.store.record(Key::Var(name.as_bstr())).cloned()))
 			.collect();
+		let injected_cwd = cwd.clone();
 		// Submission only queues the script. Bind its exact identity before
 		// any scheduler turn can announce an older background tool child.
 		let run = self.shell.submit(Script {
@@ -1231,7 +1280,8 @@ impl Driver {
 		self.host.set_reported_error(None);
 		self.host.close_touch_routes();
 		self.restore_overlay(saved);
-		self.image.publish(&mut self.store);
+		let resources = self.shell.has_session_resources();
+		self.image.publish(&mut self.store, resources, injected_cwd);
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).

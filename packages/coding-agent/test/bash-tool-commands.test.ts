@@ -14,7 +14,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/types";
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
-import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { hasResidentShell, releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
@@ -108,6 +108,42 @@ async function run(tool: BashTool, command: string, context?: AgentToolContext, 
 	const result = await tool.execute("bash-tool-commands", { command, timeout }, undefined, undefined, context);
 	const text = result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 	return { result, text };
+}
+
+const parkTest = "allows hibernation after tool queries but keeps embedded shell changes";
+it(parkTest, checkShellHibernation, 30_000);
+
+async function checkShellHibernation() {
+	// Hibernation checks every shell in the process, including those owned by other test files.
+	if (!Bun.env.OMP_PARK_TEST_CHILD) {
+		const child = Bun.spawnSync([process.execPath, "test", import.meta.path, "-t", parkTest], {
+			env: { ...Bun.env, OMP_PARK_TEST_CHILD: "1", NO_COLOR: "1" },
+			timeout: 20_000,
+		});
+		const output = Bun.stripANSI(child.stderr.toString());
+		expect(child.exitCode, output).toBe(0);
+		expect(output).toContain("1 pass");
+		return;
+	}
+	const settings = await Settings.init({
+		inMemory: true,
+		cwd,
+		overrides: { "bash.userShell": true, "bash.color": true },
+	});
+	const session = bashSession([flagTool("probe")], { settings });
+	const tool = new BashTool(session);
+	const query = await run(tool, "probe --flag one; [[ ! -v NO_COLOR ]] && probe --flag two | cat");
+	expect(query.text).toContain("probe:two");
+	expect(hasResidentShell()).toBe(false);
+	expect((await run(tool, "cd .. && probe --flag parent")).text).toContain("probe:parent");
+	expect(hasResidentShell()).toBe(false);
+	expect((await runEvalShell({ command: "probe --flag three" }, { session })).output).toContain("probe:three");
+	expect(hasResidentShell()).toBe(false);
+	await run(tool, "OMP_PARK_VALUE=kept; probe --flag four");
+	expect((await run(tool, 'probe --flag "$OMP_PARK_VALUE"')).text).toContain("probe:kept");
+	expect(hasResidentShell()).toBe(true);
+	releaseShellSessions(cwd);
+	expect(hasResidentShell()).toBe(false);
 }
 
 describe.skipIf(process.platform === "win32")("tool commands in the bash tool", () => {

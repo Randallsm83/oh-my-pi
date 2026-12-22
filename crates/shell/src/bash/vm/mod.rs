@@ -1816,6 +1816,16 @@ impl Shell {
 		}
 	}
 
+	/// Resources outside the fork image, including jobs still available to
+	/// `wait`.
+	pub(crate) fn has_session_resources(&self) -> bool {
+		self.procs.len() > 1
+			|| self
+				.procs
+				.first()
+				.is_some_and(|root| !root.jobs.is_empty() || root.fds.iter().any(|(fd, _)| fd > 2))
+	}
+
 	/// Whether root option `opt` is on between runs. A store failure reads as
 	/// off and abandons every script at the next scheduler turn.
 	pub(crate) fn root_option(&mut self, store: &mut dyn StateStore, opt: OptId) -> bool {

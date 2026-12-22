@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Long pauses with little CPU activity now appear in the log even when a filesystem wait looks like system sleep.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

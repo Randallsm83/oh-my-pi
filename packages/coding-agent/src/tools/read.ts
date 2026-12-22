@@ -2378,7 +2378,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// so waiting costs no turn latency. A single web fetch reads nothing an earlier call could change.
 		const earlier = isSingleWebUrl(effectiveParams.path)
 			? undefined
-			: earlierCalls(toolContext, signal, fileOrder("read", this.touchedFiles(effectiveParams)));
+			: earlierCalls(
+					toolContext,
+					signal,
+					fileOrder("read", () => this.touchedFiles(effectiveParams)),
+				);
 		if (earlier) await earlier;
 		const inner = await this.#executeInner(toolCallId, effectiveParams, signal, onUpdate, toolContext);
 		const innerDetails: ReadDetailsWithWindow | undefined = inner.details;

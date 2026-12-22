@@ -1,10 +1,15 @@
 import { describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { loadCapability } from "@oh-my-pi/pi-coding-agent/capability";
 import type { MCPServer } from "@oh-my-pi/pi-coding-agent/capability/mcp";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/capability/skill";
-import { listClaudePluginRoots, parseClaudePluginsRegistry } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
-import { loadSkillPromptBody, loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import {
+	listClaudePluginRoots,
+	parseClaudePluginsRegistry,
+	registeredPluginRootOf,
+} from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { findStaleSkillStandIn, loadSkillPromptBody, loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { loadSlashCommands } from "@oh-my-pi/pi-coding-agent/extensibility/slash-commands";
 import { logger } from "@oh-my-pi/pi-utils";
 import "@oh-my-pi/pi-coding-agent/discovery/claude-plugins";
@@ -93,6 +98,61 @@ describe("listClaudePluginRoots", () => {
 
 		clearDiscoveryCaches();
 		expect((await listClaudePluginRoots(ctx.home)).roots).toHaveLength(2);
+	});
+
+	test("a stale skill finds its renamed replacement without resolving every install for every candidate", async () => {
+		const install = (dir: string) => path.join(ctx.home, dir);
+		const skill = (dir: string, name: string) => ({
+			name,
+			description: "A plugin skill.",
+			source: "claude-plugins:user",
+			baseDir: path.join(install(dir), "skills", "shared"),
+			filePath: path.join(install(dir), "skills", "shared", "SKILL.md"),
+		});
+		const stale = skill("old", "shared");
+		const fresh = skill("new", "owner/shared");
+		const others = ["one", "two", "three", "four"];
+		await writeRegistry(ctx.home, { "owner@market": install("old") });
+		await listClaudePluginRoots(ctx.home);
+		clearDiscoveryCaches();
+		const plugins: Record<string, string> = { "owner@market": install("new") };
+		for (const dir of others) plugins[`${dir}@market`] = install(dir);
+		const candidates = [...others.map(dir => skill(dir, "shared")), fresh];
+		for (const candidate of candidates) await Bun.write(candidate.filePath, "body");
+		await writeRegistry(ctx.home, plugins);
+		await listClaudePluginRoots(ctx.home);
+
+		const realpath = vi.spyOn(fs, "realpathSync");
+		for (let i = 0; i < 2; i++) {
+			realpath.mockClear();
+			expect(findStaleSkillStandIn(stale, candidates)).toBe(fresh);
+			const calls = realpath.mock.calls
+				.map(([file]) => file)
+				.filter(file => typeof file === "string" && file.startsWith(ctx.home));
+			expect(calls).toHaveLength(new Set(calls).size);
+		}
+
+		// With an exact match, even an earlier relative-path match need not touch the filesystem.
+		const moved = { ...fresh, name: stale.name, filePath: path.join(fresh.baseDir, "moved.md") };
+		await Bun.write(moved.filePath, "moved");
+		realpath.mockClear();
+		expect(findStaleSkillStandIn(stale, [fresh, moved])).toBe(moved);
+		expect(realpath).not.toHaveBeenCalledWith(fresh.filePath);
+	});
+
+	test("ownership follows an install replaced by a junction and keeps the last matching root, not the deepest", async () => {
+		const alias = path.join(ctx.home, "alias");
+		const second = path.join(ctx.home, "second");
+		const file = path.join(second, "nested", "SKILL.md");
+		await fs.promises.mkdir(alias);
+		await Bun.write(file, "second");
+		await writeRegistry(ctx.home, { "inner@market": path.dirname(file), "outer@market": alias });
+		await listClaudePluginRoots(ctx.home);
+		expect(registeredPluginRootOf(file)?.pluginId).toBe("inner@market");
+		await fs.promises.rmdir(alias);
+		await fs.promises.symlink(second, alias, "junction");
+		expect(registeredPluginRootOf(file)?.pluginId).toBe("outer@market");
+		expect(registeredPluginRootOf(path.join(alias, "nested", "SKILL.md"))?.pluginId).toBe("outer@market");
 	});
 
 	test("derives the namespace from the plugin name, not the Claude cache version segment (#12151)", async () => {

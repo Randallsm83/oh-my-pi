@@ -1,5 +1,5 @@
 import { enableConsoleVtInput, restoreConsoleInputMode, startConsoleInputReader } from "@oh-my-pi/pi-natives";
-import { HIBERNATE_ARG, type Launch, type Restart } from "../cli/restart-supervisor";
+import { guardSupervisedTerminal, HIBERNATE_ARG, type Launch, type Restart } from "../cli/restart-supervisor";
 import { closeDaemonClient } from "../daemon/client";
 import { createExtensionsHost } from "./extensions-host";
 import { createJournalHost } from "./journal-host";
@@ -107,6 +107,7 @@ export async function superviseIdle(launch: Launch, launcher: string, idleMs: nu
 		if (error) {
 			ready?.reject(error);
 			ready = undefined;
+			process.stdout.write("\x1b[?2004h");
 			process.stderr.write(
 				`\r\nResume failed: ${String(error)}. Still parked; type to retry or Ctrl+D to close.\r\n`,
 			);
@@ -190,8 +191,9 @@ export async function superviseIdle(launch: Launch, launcher: string, idleMs: nu
 					channel = undefined;
 					child = undefined;
 					link.disconnect();
-					if (phase === "closed") return;
 					const clean = code === 0 && !runtime.signalCode;
+					if (!clean) terminal.restore();
+					if (phase === "closed") return;
 					// The checkpoint is committed: a crash during teardown loses nothing the supervisor holds.
 					if (phase === "retiring") sleeping();
 					else if (phase === "starting" && checkpoint && !(listening && clean)) {
@@ -243,6 +245,11 @@ export async function superviseIdle(launch: Launch, launcher: string, idleMs: nu
 		if (!active) throw new Error("Windows console input unavailable");
 		reader = active;
 	}
+	const terminal = guardSupervisedTerminal(() => {
+		phase = "closed";
+		clearTimeout(timer);
+		releaseConsole();
+	});
 	try {
 		// Leave stdin to the first launch's session picker until the TUI signals "listening".
 		try {
@@ -258,6 +265,7 @@ export async function superviseIdle(launch: Launch, launcher: string, idleMs: nu
 			}
 		}
 	} finally {
+		terminal.cancel();
 		process.stdout.write("\x1b[?2004l\x1b[?25h\x1b[0m");
 		releaseConsole();
 		try {

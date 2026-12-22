@@ -1303,15 +1303,27 @@ async function recordRegisteredPluginRoots(roots: readonly ClaudePluginRoot[]): 
 export interface RegisteredPluginRoot {
 	root: string;
 	pluginId: string;
+	relativePath: string;
 }
 
-/** The registered plugin root that holds `filePath`, if any. */
-export function registeredPluginRootOf(filePath: string): RegisteredPluginRoot | undefined {
-	let found: [string, string] | undefined;
-	for (const entry of registeredPluginRootIds) {
-		if (pathIsWithin(entry[0], filePath)) found = entry;
+/**
+ * Last matching registration wins, even for nested roots. Share normalized roots only within one
+ * synchronous scan: any install directory can become a junction without a registry change.
+ */
+export function registeredPluginRootOf(filePath: string, scan?: Map<string, string>): RegisteredPluginRoot | undefined {
+	if (!registeredPluginRootIds.size) return undefined;
+	const file = normalizePathForComparison(filePath);
+	let found: RegisteredPluginRoot | undefined;
+	for (const [root, pluginId] of registeredPluginRootIds) {
+		let normalized = scan?.get(root);
+		if (normalized === undefined) {
+			normalized = normalizePathForComparison(root);
+			scan?.set(root, normalized);
+		}
+		const relativePath = relativePathWithinNormalizedRoot(normalized, file);
+		if (relativePath !== null) found = { root, pluginId, relativePath };
 	}
-	return found && { root: found[0], pluginId: found[1] };
+	return found;
 }
 
 /**

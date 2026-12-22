@@ -37,8 +37,58 @@ async function createJournal(cwd: string): Promise<string> {
 	}
 }
 
+// Keep signals and the synthetic TTY in a disposable supervisor, never the test runner's console.
+async function runSupervisor(mode: string, exit: "crash" | "interrupt" | "clean") {
+	const runtime =
+		exit === "crash" ? 'require("node:fs").writeSync(1, "\\x1b[?9001h"); process.exit(73)' : "process.exit(0)";
+	const source = `
+		import * as fs from "node:fs";
+		import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
+		import { superviseRestarts } from "./src/cli/restart-supervisor";
+		import { superviseIdle } from "./src/hibernate/host";
+		postmortem.installProcessHandlers();
+		Object.defineProperty(process.stdout, "isTTY", { value: true });
+		process.stdin.setRawMode = () => process.stdin;
+		const running = superviseRestarts([process.execPath, "-e", ${JSON.stringify(runtime)}], undefined,
+			${mode === "idle"} ? (launch, launcher) => superviseIdle(launch, launcher, 1000) : undefined);
+		if (${exit === "interrupt"}) {
+			fs.writeSync(1, "\\x1b[?9001h");
+			process.emit("SIGINT");
+		}
+		process.exitCode = await running;
+	`;
+	const proc = Bun.spawn([process.execPath, "-e", source], {
+		cwd: path.join(import.meta.dir, ".."),
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: 5000,
+	});
+	const [code, output, error] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+	expect(code, error).toBe({ interrupt: 130, crash: 73, clean: 0 }[exit]);
+	if (exit === "clean") {
+		expect(output).not.toContain("\x1b[?9001l");
+		return;
+	}
+	expect(output).toContain("\x1b[?9001h");
+	expect(output.lastIndexOf("\x1b[?9001l")).toBeGreaterThan(output.lastIndexOf("\x1b[?9001h"));
+}
+
+for (const mode of ["restart", "idle"]) {
+	test(`${mode} supervisor restores shell keys when the runtime dies without cleanup`, () =>
+		runSupervisor(mode, "crash"));
+	test(`SIGINT restores shell keys and exits the ${mode} supervisor with status 130`, () =>
+		runSupervisor(mode, "interrupt"));
+	test(`${mode} supervisor leaves clean runtime handoffs alone`, () => runSupervisor(mode, "clean"));
+}
+
 test("two terminal restarts reopen the journal without retaining either previous runtime", async () => {
 	using dir = TempDir.createSync("omp-supervised-restart-");
+	await using daemon = await IsolatedDaemon.running();
 	const cwd = dir.path();
 	const file = await createJournal(cwd);
 	const args = [
@@ -62,7 +112,12 @@ test("two terminal restarts reopen the journal without retaining either previous
 				application: process.execPath,
 				args,
 				cwd,
-				env: { TERM: "xterm-256color", PI_CODING_AGENT_DIR: path.join(cwd, "agent"), OMP_HIBERNATE_MS: "" },
+				env: {
+					TERM: "xterm-256color",
+					PI_CODING_AGENT_DIR: path.join(cwd, "agent"),
+					OMP_DAEMON_DIR: daemon.dir,
+					OMP_HIBERNATE_MS: "",
+				},
 				cols: 100,
 				rows: 40,
 				timeoutMs: 20_000,

@@ -1,14 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-	getProjectDir,
-	isEnoent,
-	normalizePathForComparison,
-	parseFrontmatter,
-	prompt,
-	relativePathWithinNormalizedRoot,
-} from "@oh-my-pi/pi-utils";
+import { getProjectDir, isEnoent, parseFrontmatter, prompt } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
 import {
@@ -784,31 +777,20 @@ export function findStaleSkillStandIn(
 	stale: Pick<Skill, "name" | "filePath">,
 	skills: readonly Skill[],
 ): Skill | undefined {
-	const staleRoot = registeredPluginRootOf(stale.filePath);
-	const staleRelativePath = staleRoot && pathInsidePluginRoot(staleRoot.root, stale.filePath);
-	let samePath: Skill | undefined;
+	const scan = new Map<string, string>();
+	const staleRoot = registeredPluginRootOf(stale.filePath, scan);
+	// A same-name match wins even if an earlier candidate has the same path inside the plugin.
 	for (const candidate of skills) {
-		const candidateRoot = registeredPluginRootOf(candidate.filePath);
-		if (candidateRoot?.pluginId !== staleRoot?.pluginId) continue;
-		if (candidate.name === stale.name) return candidate;
-		if (
-			candidateRoot &&
-			typeof staleRelativePath === "string" &&
-			staleRelativePath === pathInsidePluginRoot(candidateRoot.root, candidate.filePath)
-		) {
-			samePath ??= candidate;
-		}
+		if (candidate.name !== stale.name) continue;
+		if (registeredPluginRootOf(candidate.filePath, scan)?.pluginId === staleRoot?.pluginId) return candidate;
 	}
-	return samePath;
-}
-
-/**
- * `filePath` relative to the registered plugin `root` holding it. A root is registered under its
- * path and its real path, and either can match a file named through the other (`/var` vs
- * `/private/var` on macOS), so both sides are compared in normalized form.
- */
-function pathInsidePluginRoot(root: string, filePath: string): string | null {
-	return relativePathWithinNormalizedRoot(normalizePathForComparison(root), normalizePathForComparison(filePath));
+	if (!staleRoot) return undefined;
+	for (const candidate of skills) {
+		if (candidate.name === stale.name) continue;
+		const root = registeredPluginRootOf(candidate.filePath, scan);
+		if (root?.pluginId === staleRoot.pluginId && root.relativePath === staleRoot.relativePath) return candidate;
+	}
+	return undefined;
 }
 
 /**

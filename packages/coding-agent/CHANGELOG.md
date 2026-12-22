@@ -48,6 +48,8 @@
 - With `bash.userShell` enabled, `cmd &` in a bash line now leaves a tracked `proc://` job again: the line runs in the embedded shell instead of starting the job untracked in the user shell.
 - With `bash.userShell` enabled, `&` inside a heredoc delimited by `'END DOC'` or `"END DOC"` stays text, and background jobs after it are tracked.
 - `omp usage reset <account>` and the `/usage reset` picker no longer read a Claude account's saved resets twice in a row before spending one, which the provider rate-limited so the spend failed with "couldn't load this account's saved resets"; a rate-limited read now names the HTTP 429 instead of "network/auth" or "try /login".
+- Marketplace update checks and automatic upgrades now pick up changes to pinned Git commits when the catalog omits the plugin version.
+- Upgrading a marketplace plugin no longer changes which plugin owns a shared skill name.
 
 ## [19.8.9] - 2026-12-22
 

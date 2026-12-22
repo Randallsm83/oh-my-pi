@@ -11,10 +11,12 @@ import {
 	getCachedPluginPath,
 	type InstalledPluginEntry,
 	MarketplaceManager,
+	type PluginSource,
 	readInstalledPluginsRegistry,
 	readMarketplacesRegistry,
 	writeMarketplacesRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -886,6 +888,109 @@ describe("MarketplaceManager", () => {
 		expect((await installHello()).version).toBe("1.0.0");
 		await afterInstall?.();
 		expect(await manager.checkForUpdates()).toEqual(expected);
+	});
+
+	describe("remote Git pins", () => {
+		// Same short SHA and manifest version, with the new pin sorting before the old one.
+		const previous = `abcdef0${"f".repeat(33)}`;
+		const next = `abcdef0${"1".repeat(33)}`;
+		const url = { source: "url", url: "https://example.com/hello.git" } as const;
+
+		async function installPinned(source: Exclude<PluginSource, string>, scope: Scope = "user") {
+			await addHello();
+			await setCatalogEntry("version", undefined);
+			await setCatalogEntry("source", { ...source, sha: previous });
+			spyOn(vcs, "clone").mockImplementation(async (_url, dir, options) => {
+				if (!options?.sha) throw new Error("Expected a pinned checkout");
+				put(path.join(dir, ".git", "HEAD"), `${options.sha}\n`);
+				const plugin = source.source === "git-subdir" ? path.join(dir, source.path) : dir;
+				put(path.join(plugin, "package.json"), { name: "hello-plugin", version: "1.0.0", gitHead: options.sha });
+			});
+			await installHello({ scope });
+		}
+
+		it("previews a pin offline and updates a disabled project plugin without losing settings", async () => {
+			await installPinned(url, "project");
+			const project = path.join(root, "project");
+			await manager.setPluginEnabled(HELLO, false);
+			await editJson(path.join(project, "omp-plugins.lock.json"), config => {
+				config.settings = { "hello-plugin": { color: "blue" } };
+			});
+			expect(await manager.checkForUpdates()).toEqual([]);
+			await setCatalogEntry("source", { ...url, sha: next });
+
+			const pending = await manager.checkForUpdates();
+			expect(pending).toEqual([
+				{
+					pluginId: HELLO,
+					scope: "project",
+					from: expect.stringContaining("1.0.0"),
+					to: expect.stringContaining(next.slice(0, 12)),
+				},
+			]);
+			expect(await manager.previewUpgradeAllPlugins()).toEqual(pending);
+			expect(vcs.clone).toHaveBeenCalledTimes(1);
+			expect((await registered("project"))?.[0].gitCommitSha).toBe(previous);
+
+			await manager.upgradeAllPlugins();
+			expect((await registered("project"))?.[0]).toMatchObject({ gitCommitSha: next, enabled: false });
+			const pkg = await Bun.file(path.join(project, "node_modules", "hello-plugin", "package.json")).json();
+			expect(pkg.gitHead).toBe(next);
+			expect(await lock(project)).toMatchObject({
+				plugins: { "hello-plugin": { enabled: false } },
+				settings: { "hello-plugin": { color: "blue" } },
+			});
+			expect(await manager.checkForUpdates()).toEqual([]);
+		});
+
+		async function installLegacy(source: Exclude<PluginSource, string>) {
+			await installPinned(source);
+			await editJson(path.join(root, "installed_plugins.json"), registry => {
+				delete (registry.plugins as Record<string, InstalledPluginEntry[]>)[HELLO][0].gitCommitSha;
+			});
+		}
+
+		it("uses a legacy checkout's detached HEAD without rewriting the registry during checks", async () => {
+			const github = { source: "github", repo: "test/hello" } as const;
+			await installLegacy(github);
+			expect(await manager.checkForUpdates()).toEqual([]);
+			await setCatalogEntry("source", { ...github, sha: next });
+			expect(await manager.checkForUpdates()).toMatchObject([{ pluginId: HELLO, scope: "user" }]);
+			expect((await registered("user"))?.[0].gitCommitSha).toBeUndefined();
+		});
+
+		it("reinstalls a legacy git-subdir without a cached HEAD only once", async () => {
+			await installLegacy({ source: "git-subdir", url: "test/hello", path: "plugins/hello" });
+			expect(await manager.upgradeAllPlugins()).toMatchObject([{ pluginId: HELLO, scope: "user" }]);
+			expect((await registered("user"))?.[0].gitCommitSha).toBe(previous);
+			expect(await manager.checkForUpdates()).toEqual([]);
+		});
+
+		it("ignores floating refs and lets a declared catalog version override a changed pin", async () => {
+			await installPinned(url);
+			await setCatalogEntry("source", { ...url, ref: "main" });
+			expect(await manager.checkForUpdates()).toEqual([]);
+			await setCatalogEntry("source", { ...url, sha: next.slice(0, 12) });
+			expect(await manager.checkForUpdates()).toEqual([]);
+			await setCatalogEntry("source", { ...url, sha: next });
+			await setCatalogEntry("version", "1.0.0");
+			expect(await manager.checkForUpdates()).toEqual([]);
+			await setCatalogEntry("version", "2.0.0");
+			expect(await manager.checkForUpdates()).toEqual(UPDATE);
+		});
+	});
+
+	it("keeps plugin discovery order when only the first plugin upgrades", async () => {
+		await installHelloIn("user");
+		await manager.addMarketplace(namedMarketplace(path.join(root, "other"), "other-market", "other-plugin"));
+		await manager.installPlugin("other-plugin", "other-market");
+		await setPluginJsonVersion("2.0.0");
+
+		expect(await manager.upgradeAllPlugins()).toEqual(UPDATE);
+		expect((await manager.listInstalledPlugins()).map(plugin => plugin.id)).toEqual([
+			HELLO,
+			"other-plugin@other-market",
+		]);
 	});
 
 	it("upgradePlugin keeps the scope and names the new version in the registry before removing old files", async () => {

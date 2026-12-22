@@ -141,7 +141,9 @@ Updating a marketplace and upgrading a plugin are separate steps. The first fetc
 /reload keep
 ```
 
-`/marketplace upgrade` upgrades every marketplace plugin with a newer version in its catalog. Pass `name@marketplace` to upgrade one. From your shell, `omp update --plugins` does the same, and `omp update --plugins --check` lists what would change.
+`/marketplace upgrade` checks the cached catalogs for plugin version updates. If a catalog entry omits the version but pins a remote Git plugin to a full commit SHA, omp upgrades it when the commit differs. Pass `name@marketplace` to upgrade one plugin.
+
+From your shell, `omp update --plugins --check` previews changes against the cached catalogs and `omp update --plugins` applies them. `omp plugin upgrade name@marketplace` forces a reinstall even when nothing changed.
 
 For npm and Git plugins, upgrade by package name, or install a specific version:
 

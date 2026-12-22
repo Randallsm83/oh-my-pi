@@ -1119,6 +1119,8 @@ export declare class Shell {
    * dropping it (which would SIGKILL them via kill-on-drop).
    */
   liveBackgroundJobCount(): Promise<number>
+  /** Whether an idle shell owns state that a fresh session would lose. */
+  hasPersistentState(): boolean
   /**
    * Every live external this shell session holds, whether a run is in
    * flight or not: background jobs (`cmd &`, `nohup cmd &`) earlier runs

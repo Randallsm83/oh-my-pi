@@ -312,6 +312,10 @@ struct ChildrenState {
 }
 
 impl Children {
+	pub(crate) fn has_held_processes(&self) -> bool {
+		!self.0.pids.lock().is_empty()
+	}
+
 	/// Pids of the live externals spawned by the run in flight, in spawn
 	/// order; empty while no run is in flight.
 	pub fn pids(&self) -> Vec<i32> {
@@ -398,9 +402,11 @@ pub struct LatestImage {
 /// The state behind a [`LatestImage`].
 struct Latest {
 	/// The published state with the queued merges applied.
-	image:  Image,
+	image:        Image,
 	/// Adopted fork changes the driver has yet to write into the session.
-	merges: Vec<Merge>,
+	merges:       Vec<Merge>,
+	resources:    bool,
+	injected_cwd: Option<BString>,
 }
 
 impl LatestImage {
@@ -408,6 +414,38 @@ impl LatestImage {
 	/// adopted since: while a command runs, the state it started from.
 	pub fn get(&self) -> Image {
 		self.slot.lock().image.clone()
+	}
+
+	/// Compare only at idle, after per-command environment overrides have been
+	/// restored.
+	pub(crate) fn has_persistent_state(&self, initial: &Image) -> bool {
+		let latest = self.slot.lock();
+		if latest.resources {
+			return true;
+		}
+		// Root-only records are not part of the fork image.
+		let store = &latest.image.store;
+		let changed = |key| store.record(Key::Misc(key)) != initial.store.record(Key::Misc(key));
+		if changed(MiscKey::Rlimits) || changed(MiscKey::Getopts) || changed(MiscKey::Mode) {
+			return true;
+		}
+		// A host-supplied working directory is replayable, a shell change is not.
+		let cwd = store.record(Key::Misc(MiscKey::Cwd));
+		if cwd != initial.store.record(Key::Misc(MiscKey::Cwd))
+			&& !matches!(cwd, Some(Record::Misc(dir)) if Some(dir) == latest.injected_cwd.as_ref())
+		{
+			return true;
+		}
+		let changes = store.image().diff(initial.store.image());
+		changes.changes().any(|(key, record)| match key {
+			Key::Var(name) if name.as_bytes() == b"PWD" => !matches!(
+				record,
+				Some(Record::Var(var)) if var.attrs == crate::bash::Attrs::EXPORT
+					&& matches!(&var.value, crate::bash::VarValue::Str(dir) if Some(dir) == latest.injected_cwd.as_ref())
+			),
+			Key::Var(_) | Key::DirStack | Key::Misc(MiscKey::ZshRlimits) => true,
+			_ => carried(key),
+		})
 	}
 
 	/// Carry what a fork of this session changed, from `base` (the image it
@@ -444,15 +482,29 @@ impl LatestImage {
 	}
 
 	fn new(store: &MemStore, jobs: Vec<LiveJob>, waker: Waker) -> Self {
-		let image = Image { store: Arc::new(store.clone()), jobs };
-		let latest = Latest { image, merges: Vec::new() };
+		let latest = Latest {
+			image:        Image { store: Arc::new(store.clone()), jobs },
+			merges:       Vec::new(),
+			resources:    false,
+			injected_cwd: None,
+		};
 		Self { slot: Arc::new(Mutex::new(latest)), waker }
 	}
 
 	/// Write the adopted changes into `store` and publish it with the `jobs`
 	/// that run: a command boundary.
-	fn publish(&self, store: &mut MemStore, jobs: Vec<LiveJob>) {
+	fn publish(
+		&self,
+		store: &mut MemStore,
+		jobs: Vec<LiveJob>,
+		resources: bool,
+		cwd: Option<BString>,
+	) {
 		let mut latest = self.slot.lock();
+		latest.resources = resources;
+		if cwd.is_some() {
+			latest.injected_cwd = cwd;
+		}
 		latest.publish(store);
 		latest.image.jobs = jobs;
 	}
@@ -1260,6 +1312,7 @@ impl Driver {
 			.set_event_mask(events.as_ref().map_or(EventMask::NONE, |sink| sink.mask()));
 		self.host.set_reported_error(reported_error);
 		// The values the overlay hides, restored after the run.
+		let injected_cwd = cwd.clone();
 		let saved = self.overlay(env.iter().map(|(name, _)| name));
 		if let Some(carried) = env_carry.as_ref().and_then(|carry| carry.0.lock().take()) {
 			self.restore_overlay(carried);
@@ -1412,7 +1465,10 @@ impl Driver {
 		self.restore_overlay(saved);
 		let mut jobs = self.source_jobs.clone();
 		jobs.extend(self.shell.live_jobs());
-		self.image.publish(&mut self.store, jobs);
+		let resources = self.shell.has_session_resources();
+		self
+			.image
+			.publish(&mut self.store, jobs, resources, injected_cwd);
 		let cwd = store_cwd(&self.store);
 		let errexit = self.shell.root_option(&mut self.store, OptId::Errexit);
 		// The caller may have stopped waiting (dropped future).

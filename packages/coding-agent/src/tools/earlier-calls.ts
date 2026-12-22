@@ -73,30 +73,30 @@ function filesOverlap(ours: readonly string[], theirs: readonly string[]): boole
 	});
 }
 
+type FileTargets = readonly string[] | undefined | (() => readonly string[] | undefined);
+
 /**
- * The earlier calls a call doing `effect` on `files` (its {@link FileTouchingTool.touchedFiles}) waits for: those
- * the effect rule orders it after, except earlier reads and writes that name only other files. Commands (`exec`)
- * may touch any file, so they are always waited for when the rule says so; unknown files on either side count as
- * overlapping.
+ * Wait for earlier calls the effect rule orders us after, except reads and writes on disjoint files.
+ * Resolve our targets only for an actual comparison: probing a mounted filesystem can block the UI.
+ * Commands can touch any file. Unknown files on either side count as overlapping.
  */
-export function fileOrder(
-	effect: "read" | "write",
-	files: readonly string[] | undefined,
-): (call: EarlierToolCall) => boolean {
+export function fileOrder(effect: "read" | "write", files: FileTargets): (call: EarlierToolCall) => boolean {
 	return call => {
 		if (!effectWaitsFor(effect, call.effect)) return false;
-		if (call.effect === "exec" || files === undefined || !isFileTouching(call.tool)) return true;
+		if (call.effect === "exec" || !isFileTouching(call.tool)) return true;
+		if (typeof files === "function") files = files();
+		if (files === undefined) return true;
 		const theirs = call.tool.touchedFiles(call.args);
 		return theirs === undefined || filesOverlap(files, theirs);
 	};
 }
 
 /**
- * The earlier calls an `edit`/`write` of `files` waits for: {@link fileOrder}, so writes to other files run alongside;
+ * The earlier calls an `edit`/`write` waits for: {@link fileOrder}, so writes to other files run alongside;
  * the batch's last edit/write also waits for every other one, since its LSP flush formats and diagnoses their files.
  */
 export function fileWriteOrder(
-	files: readonly string[] | undefined,
+	files: FileTargets,
 	toolCall: ToolCallContext | undefined,
 ): (call: EarlierToolCall) => boolean {
 	const order = fileOrder("write", files);

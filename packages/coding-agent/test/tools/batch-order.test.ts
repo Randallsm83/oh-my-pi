@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,6 +12,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { approvalTargetKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
 import type { FileTouchingTool } from "@oh-my-pi/pi-coding-agent/tools/earlier-calls";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -76,7 +78,7 @@ function slowWriter(
 const briefly = () => Bun.sleep(200);
 
 /**
- * Runs one assistant message holding `calls` through the real loop and the real `bash`/`write` tools plus
+ * Runs one assistant message holding `calls` through the real loop and the real `bash`/`read`/`write` tools plus
  * `slow_write`; returns each call's text by id. `onEnd` sees each call finish.
  */
 async function runBatch(
@@ -92,7 +94,7 @@ async function runBatch(
 		{
 			systemPrompt: [""],
 			messages: [],
-			tools: [new BashTool(session), new WriteTool(session), slowWriter(directory, hold)],
+			tools: [new BashTool(session), new ReadTool(session), new WriteTool(session), slowWriter(directory, hold)],
 		},
 		{
 			model: mock.model,
@@ -128,6 +130,39 @@ const write = (id: string, name: "write" | "slow_write", file: string, content: 
 	id,
 	name,
 	arguments: { path: file, content },
+});
+
+it("reads ranges side by side without synchronously probing the filesystem", async () => {
+	const directory = await tempDirectory();
+	await Bun.write(path.join(directory, "target.txt"), "first\nsecond\n");
+	using literal = spyOn(syncFs, "lstatSync");
+	using canonical = spyOn(syncFs, "realpathSync");
+	const texts = await runBatch(directory, [
+		{ type: "toolCall", id: "first", name: "read", arguments: { path: "target.txt:1:raw" } },
+		{ type: "toolCall", id: "second", name: "read", arguments: { path: "target.txt:2:raw" } },
+	]);
+	expect(texts.get("first")).toContain("first");
+	expect(texts.get("second")).toContain("second");
+	expect(literal.mock.calls.some(([p]) => String(p).includes("target.txt"))).toBe(false);
+	expect(canonical.mock.calls.some(([p]) => String(p).includes("target.txt"))).toBe(false);
+});
+
+it("waits for a write to a ranged read's file but lets a different file unblock that write", async () => {
+	const directory = await tempDirectory();
+	await Bun.write(path.join(directory, "b.txt"), "independent\n");
+	const ready = Promise.withResolvers<void>();
+	const texts = await runBatch(
+		directory,
+		[
+			write("writer", "slow_write", "a.txt", "new value\n"),
+			{ type: "toolCall", id: "same", name: "read", arguments: { path: "a.txt:1" } },
+			{ type: "toolCall", id: "other", name: "read", arguments: { path: "b.txt" } },
+		],
+		() => ready.promise,
+		id => id === "other" && ready.resolve(),
+	);
+	expect(texts.get("same")).toContain("new value");
+	expect(texts.get("other")).toContain("independent");
 });
 
 describe.skipIf(process.platform === "win32")("calls of one message", () => {

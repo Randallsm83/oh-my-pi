@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { unsetEnv } from "@oh-my-pi/pi-utils/unset-env";
 import { OSC_7577_TOKEN_ENV } from "../utils/program-resume-token";
@@ -65,6 +66,29 @@ export function requestSupervisedRestart(cmd: string[], resumeToken: string | un
 	return promise;
 }
 
+/** A runtime can die without stopping its driver. Don't pop any of the driver's terminal stacks twice. */
+export function guardSupervisedTerminal(releaseConsole?: () => void) {
+	const postmortem: typeof Postmortem = require("@oh-my-pi/pi-utils/postmortem.js");
+	const restore = (): void => {
+		if (!process.stdout.isTTY || postmortem.isTerminalDeclaredDead()) return;
+		try {
+			// Signal exits bypass both async finally blocks and buffered stream writes.
+			fs.writeSync(1, "\x1b[?9001l\x1b[?2004l\x1b[?25h\x1b[0m");
+		} catch {
+			// A revoked console cannot be restored.
+		}
+	};
+	const cancel = postmortem.register(
+		"supervised-terminal",
+		() => {
+			restore();
+			releaseConsole?.();
+		},
+		{ exitOnly: true },
+	);
+	return { restore, cancel };
+}
+
 /** Own the terminal command's lifetime without loading the interactive runtime. */
 export async function superviseRestarts(
 	cmd: string[],
@@ -95,10 +119,16 @@ export async function superviseRestarts(
 			},
 			onDisconnect: () => closed.resolve(),
 		});
-		const status = await child.exited;
-		// Bun may report process exit before delivering the last IPC message.
-		await closed.promise;
-		if (status !== 0 || !replacement) return status;
-		launch = replacement;
+		const terminal = guardSupervisedTerminal();
+		try {
+			const status = await child.exited;
+			if (status !== 0 || child.signalCode) terminal.restore();
+			// Bun may report process exit before delivering the last IPC message.
+			await closed.promise;
+			if (status !== 0 || !replacement) return status;
+			launch = replacement;
+		} finally {
+			terminal.cancel();
+		}
 	}
 }

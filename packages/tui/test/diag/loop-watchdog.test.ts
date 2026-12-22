@@ -158,7 +158,27 @@ describe("LoopWatchdog", () => {
 		expect(h.wd.isStalled()).toBe(stalled);
 		h.tick(82_641);
 		expect(h.wd.isStalled()).toBe(stalled);
-		expect(h.warn.mock.calls).toEqual(stalled ? [warning(82_391, "unknown", { cpuMs })] : []);
+		expect(h.warn.mock.calls).toEqual([
+			[stalled ? "ui.loop-blocked" : "ui.loop-gap", { blockedMs: 82_391, cpuMs, phase: "unknown" }],
+		]);
+	});
+
+	test("logs a low-CPU gap between blocks without suppressing either block or stalling input", () => {
+		const h = harness();
+		h.wd.start();
+		h.setNow(600, 100);
+		h.tick(600);
+		h.span("render", 800, 70_850);
+		h.setNow(70_850, 103);
+		expect(h.wd.isStalled()).toBe(false);
+		h.tick(70_850);
+		expect(h.wd.isStalled()).toBe(false);
+		h.tick(71_450);
+		expect(h.warn.mock.calls).toEqual([
+			warning(350, "unknown", { cpuMs: 100 }),
+			["ui.loop-gap", { blockedMs: 70_000, cpuMs: 3, phase: "render", phaseMs: 70_000 }],
+			warning(350, "unknown", { cpuMs: 0 }),
+		]);
 	});
 
 	test("bounds healthy CPU reads per second and excludes prior windows from stall accounting", () => {
@@ -224,17 +244,21 @@ test("attributes a late tick only to samples in the blocked window", () => {
 
 test.each([
 	["healthy", [250], 810, 310],
-	["suspended", [10_250], 10_810, 310],
+	["low-CPU gap", [10_250], 10_810, 310],
 	["deduped then recovered", [600, 1200, 1450], 2010, 310],
-] as const)("drains samples on %s ticks without logging another warning", (kind, ticks, next, blocked) => {
+] as const)("keeps samples from %s ticks out of the next block report", (kind, ticks, next, blocked) => {
 	const h = sampled();
 	h.wd.start();
 	for (const time of ticks) {
 		h.enqueue({ atMs: time, frames: [RENDER, MAIN] });
 		h.tick(time);
 	}
-	const before = kind === "deduped then recovered" ? 1 : 0;
-	expect(h.warn).toHaveBeenCalledTimes(before);
+	const before = kind === "healthy" ? 0 : 1;
+	if (kind === "low-CPU gap") {
+		expect(h.warn.mock.calls).toEqual([["ui.loop-gap", { blockedMs: 10_000, cpuMs: 0, phase: "unknown" }]]);
+	} else {
+		expect(h.warn).toHaveBeenCalledTimes(before);
+	}
 	h.tick(next);
 	expect(h.warn.mock.calls.slice(before)).toEqual([warning(blocked)]);
 });

@@ -33,6 +33,9 @@
 - Enter submits `/review #123` and `/annotate code-review #123` without replacing the PR number with a GitHub link.
 - Fixed file-specific language server requests and write diagnostics starting in the parent workspace instead of the target Git repository, including through Windows junctions.
 - Fixed ovnfs checkouts for isolated tasks and `/wt` when a Windows repository is opened through a mounted folder.
+- Independent reads, writes and edits skip unnecessary file ordering checks on slow drives.
+- Looking up a replacement for an outdated skill no longer resolves every plugin path for every candidate.
+- On Windows, an interrupted session or a crashed worker no longer leaves the shell receiving numeric key codes.
 - Stopped the background daemon writing session environments and MCP server credentials to `daemon.db` in plaintext: they are now sealed with a key that exists only in the daemon's memory, and an existing store is sealed and compacted the first time the new daemon opens it. A detached service that outlives the daemon keeps running but must be started again rather than restarted, since its environment is no longer readable.
 - Applied advisor continuation severity and cooldown rules to notes queued at a completed-answer boundary.
 - Refused `bash.gitGuard` with external `bash.userShell` execution instead of silently bypassing protection; use the embedded shell or a Bash snapshot when the guard is enabled.

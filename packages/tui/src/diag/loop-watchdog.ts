@@ -7,7 +7,7 @@ export interface LoopWatchdogOptions {
 	intervalMs?: number;
 	/** A tick later than this past its deadline counts as a block. Default 250. */
 	thresholdMs?: number;
-	/** Overshoot beyond this is suppressed only when the process burned negligible CPU. Default 60_000. */
+	/** Overshoot beyond this with negligible CPU is logged as a gap, not a block. Default 60_000. */
 	sleepMs?: number;
 	/** Monotonic clock source; injectable for tests. Default `performance.now`. */
 	now?: () => number;
@@ -29,8 +29,8 @@ interface LoopWatchdogTimer {
 }
 
 /**
- * Fraction of a missed interval that may be process CPU time while the gap is
- * still treated as system sleep. Keep this near zero: cgroup throttling and
+ * Fraction of a missed interval below which a long gap is ambiguous.
+ * Keep this near zero: cgroup throttling and
  * scheduler contention can make a CPU-bound loop consume far less CPU than wall
  * time. One percent allows a little measurement/background jitter while erring
  * toward reporting a severe stall instead of hiding it.
@@ -38,15 +38,14 @@ interface LoopWatchdogTimer {
 const CPU_BUSY_RATIO = 0.01;
 
 // Bound the healthy CPU history included in a late tick's cpuMs. Extra
-// pre-stall CPU can only favor reporting a block, never hide one as sleep.
+// pre-stall CPU can only favor reporting a block over a gap.
 const CPU_WINDOW_MS = 1000;
 
 /**
  * Always-on event-loop lag probe. Each tick is scheduled `intervalMs` ahead,
  * with that target recorded as its deadline; a tick that fires `thresholdMs`
- * past its deadline means the loop was blocked that long. The overshoot is
- * logged once on the rising edge (one block ⇒ one line, deduped via
- * `#wasBlocked`). Attribution via
+ * past its deadline is reported as a block on the rising edge only (deduped
+ * via `#wasBlocked`), except for long low-CPU gaps. Attribution via
  * {@link takeLoopPhaseAttribution} totals each innermost phase only after the tick's
  * deadline. A phase is named, with `phaseMs`, only when its total outweighs all
  * unlabeled time in that late window; otherwise the block remains "unknown".
@@ -56,11 +55,9 @@ const CPU_WINDOW_MS = 1000;
  * `setTimeout` handle does, via `clearTimeout`). The `#generation` guard remains
  * as a fallback for injected handles that cannot cancel.
  *
- * A long overshoot is classified by CPU time rather than by duration. System
- * sleep and a CPU-bound wedge both produce an arbitrarily large gap, so duration
- * alone cannot tell them apart, and suppressing on duration discards exactly the
- * worst stalls. Only a gap the process spent negligible CPU on is treated as
- * sleep. CPU accounting is process-wide, so worker activity errs toward logging.
+ * Negligible process CPU during a long delay cannot distinguish suspension
+ * from a blocked wait. Log each such delay as `ui.loop-gap` without treating
+ * it as a stall for input decoding or blaming a sampled stack.
  *
  * With a sampler, a logged block also carries `cause`, `causeShare` and `top`
  * from {@link summarizeBlock}: the stack frames that dominated the blocked
@@ -140,8 +137,8 @@ export class LoopWatchdog {
 	 * than `thresholdMs` overdue — or a detected block ended within the last
 	 * `thresholdMs`. Input read at such a moment may be keystrokes the block
 	 * batched into one read. Resolves both orders in which a resumed loop can
-	 * run the late tick and the queued stdin read. A suspended-process gap is
-	 * not a stall, and a stopped watchdog never reports one.
+	 * run the late tick and the queued stdin read. Long low-CPU gaps do not
+	 * count as stalls, and a stopped watchdog never reports one.
 	 */
 	isStalled(): boolean {
 		if (!this.#running) return false;
@@ -149,12 +146,11 @@ export class LoopWatchdog {
 		if (now - this.#stallEndedAt <= this.#thresholdMs) return true;
 		const overdueMs = now - this.#expected;
 		if (overdueMs <= this.#thresholdMs) return false;
-		// Sampling CPU time is a syscall; only a gap long enough to be a suspension needs it.
-		return overdueMs <= this.#sleepMs || !this.#isSuspension(overdueMs, this.#cpuNow() - this.#cpuBaseline);
+		// Sampling CPU time is a syscall; only long gaps need it.
+		return overdueMs <= this.#sleepMs || !this.#isLowCpuGap(overdueMs, this.#cpuNow() - this.#cpuBaseline);
 	}
 
-	/** A long gap the process spent negligible CPU on: it was suspended, not blocked. */
-	#isSuspension(blockedMs: number, cpuMs: number): boolean {
+	#isLowCpuGap(blockedMs: number, cpuMs: number): boolean {
 		return blockedMs > this.#sleepMs && cpuMs < blockedMs * CPU_BUSY_RATIO;
 	}
 
@@ -180,26 +176,25 @@ export class LoopWatchdog {
 		const phase = takeLoopPhaseAttribution(now);
 		let cpuSample: number | undefined;
 		if (blockedMs > this.#thresholdMs) {
-			// Close the CPU window on every late tick, including suspended gaps.
+			// Close the CPU window on every late tick, including low-CPU gaps.
 			cpuSample = this.#cpuNow();
 			const cpuMs = cpuSample - this.#cpuBaseline;
-			if (this.#isSuspension(blockedMs, cpuMs)) {
-				this.#wasBlocked = false;
-			} else {
-				this.#stallEndedAt = now;
-				if (!this.#wasBlocked) {
-					this.#wasBlocked = true;
-					const samples = this.#sampler?.drain();
-					const block = samples?.length ? summarizeBlock(samples, blockedMs) : undefined;
-					logger.warn("ui.loop-blocked", {
-						blockedMs: Math.round(blockedMs),
-						cpuMs: Math.round(cpuMs),
-						phase: phase?.label ?? "unknown",
-						...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
-						...(block
-							? { cause: block.cause, causeShare: Math.round(block.share * 100) / 100, top: block.top }
-							: {}),
-					});
+			const gap = this.#isLowCpuGap(blockedMs, cpuMs);
+			if (!gap) this.#stallEndedAt = now;
+			if (gap || !this.#wasBlocked) {
+				this.#wasBlocked = !gap;
+				const samples = gap ? undefined : this.#sampler?.drain();
+				const block = samples?.length ? summarizeBlock(samples, blockedMs) : undefined;
+				logger.warn(gap ? "ui.loop-gap" : "ui.loop-blocked", {
+					blockedMs: Math.round(blockedMs),
+					cpuMs: Math.round(cpuMs),
+					phase: phase?.label ?? "unknown",
+					...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
+					...(block
+						? { cause: block.cause, causeShare: Math.round(block.share * 100) / 100, top: block.top }
+						: {}),
+				});
+				if (!gap) {
 					this.#armTick(cpuSample);
 					return;
 				}

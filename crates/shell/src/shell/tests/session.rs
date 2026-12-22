@@ -1280,7 +1280,6 @@ async fn pids_reports_in_flight_children_until_run_returns() {
 }
 
 /// Run `command` on `shell`, which must succeed; its output.
-#[cfg(unix)]
 async fn run_ok(shell: &Shell, command: &str) -> String {
 	let (tx, rx) = flume::unbounded();
 	let result = shell
@@ -1293,6 +1292,45 @@ async fn run_ok(shell: &Shell, command: &str) -> String {
 		.expect("run");
 	assert_eq!(result.exit_code, Some(0), "{command}");
 	rx.drain().collect()
+}
+
+#[tokio::test]
+async fn persistent_state_distinguishes_queries_from_shell_changes() {
+	let _guard = shell_test_lock().lock().await;
+	let shell = Shell::new(None);
+	assert!(!shell.has_persistent_state());
+	run_ok(&shell, "printf '%s\\n' hello | cat; true").await;
+	assert!(!shell.has_persistent_state());
+	assert_eq!(run_ok(&shell, "trap 'printf done' EXIT").await, "done");
+	assert!(!shell.has_persistent_state());
+	run_ok(&shell, "OMP_PARK_TEST=kept").await;
+	assert!(shell.has_persistent_state());
+	assert_eq!(run_ok(&shell, "printf %s \"$OMP_PARK_TEST\"").await, "kept");
+	assert!(shell.has_persistent_state());
+	run_ok(&shell, "unset OMP_PARK_TEST").await;
+	assert!(!shell.has_persistent_state());
+
+	for command in [
+		"f() { :; }",
+		"alias q=true",
+		"set -u",
+		"trap ':' USR1",
+		"set -- kept",
+		"OLDPWD=kept",
+		#[cfg(unix)]
+		"ulimit -Sf 0",
+		"cd ..",
+		"exec 8>&1",
+		"sleep 30 &",
+	] {
+		let shell = Shell::new(None);
+		run_ok(&shell, command).await;
+		assert!(shell.has_persistent_state(), "{command}");
+	}
+	let fork = shell.fork();
+	run_ok(&fork, "OMP_FORK_TEST=kept").await;
+	assert!(shell.adopt(&fork));
+	assert!(shell.has_persistent_state());
 }
 
 /// Start `command` on `shell`, then hold the run until `gate` exists;

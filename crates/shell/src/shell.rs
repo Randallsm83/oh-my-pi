@@ -313,15 +313,14 @@ struct SessionHandles {
 	children: Children,
 	/// The session's state at its last command boundary.
 	image:    LatestImage,
+	/// The shell after startup and snapshot loading, before the first command.
+	initial:  Image,
 }
 
 impl SessionHandles {
 	fn of(session: &Session) -> Self {
-		Self {
-			children: session.children(),
-			image:    session.latest_image(),
-			units:    session.units(),
-		}
+		let image = session.latest_image();
+		Self { children: session.children(), initial: image.get(), image, units: session.units() }
 	}
 }
 
@@ -518,6 +517,16 @@ impl Shell {
 			.lock()
 			.as_ref()
 			.map_or_else(Vec::new, |active| active.children.pids())
+	}
+
+	/// Whether an idle shell owns state that a fresh session would lose.
+	#[must_use]
+	pub fn has_persistent_state(&self) -> bool {
+		!self.mounts.is_empty()
+			|| self.active.lock().as_ref().is_some_and(|active| {
+				active.children.has_held_processes()
+					|| active.image.has_persistent_state(&active.initial)
+			})
 	}
 
 	/// Every live external the session holds, in or between runs, with

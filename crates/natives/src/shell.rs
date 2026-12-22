@@ -1087,6 +1087,12 @@ impl Shell {
 		self.inner.live_background_job_count().await
 	}
 
+	/// Whether an idle shell owns state that a fresh session would lose.
+	#[napi]
+	pub fn has_persistent_state(&self) -> bool {
+		self.inner.has_persistent_state()
+	}
+
 	/// Every live external this shell session holds, whether a run is in
 	/// flight or not: background jobs (`cmd &`, `nohup cmd &`) earlier runs
 	/// left running included. Each is unreaped while held, so its pid names

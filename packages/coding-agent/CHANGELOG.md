@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- Windows terminal sessions can hibernate after read-only embedded shell commands without dropping shell variables, functions or jobs.
 - `omp skill search`, `install`, `update` and `info` now honor `--registry` instead of always using `skills.registryUrl`.
 - Creating a TypeScript file no longer stops language server results in projects using TypeScript 5.5 or older.
 - Automatic session title changes now refresh the icon and short code instead of keeping the original topic. Manually named sessions stay unchanged.

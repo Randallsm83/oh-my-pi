@@ -36,13 +36,13 @@ async function runMarketplaceAutoUpdate(options: MarketplaceAutoUpdateOptions): 
 			clearPluginRootsCache: options.clearPluginRootsCache,
 		});
 		await mgr.refreshStaleMarketplaces();
-		const updates = await mgr.checkForUpdates();
-		if (updates.length === 0) return;
 		if (options.autoUpdate === "auto") {
-			await mgr.upgradeAllPlugins();
-			logger.debug(`Auto-upgraded ${updates.length} marketplace plugin(s)`);
+			const upgraded = await mgr.upgradeAllPlugins();
+			if (upgraded.length) logger.debug(`Auto-upgraded ${upgraded.length} marketplace plugin(s)`);
 		} else {
-			logger.debug(`${updates.length} marketplace plugin update(s) available — /marketplace upgrade`);
+			const updates = await mgr.checkForUpdates();
+			if (updates.length)
+				logger.debug(`${updates.length} marketplace plugin update(s) available — /marketplace upgrade`);
 		}
 	} catch {
 		// Silently ignore — network failure, corrupt data, offline.

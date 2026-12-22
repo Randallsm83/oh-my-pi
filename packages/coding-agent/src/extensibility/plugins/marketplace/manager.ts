@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, logger, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "../../../tools/path-utils";
 import { linkPluginDirectory } from "../directory-link";
@@ -101,6 +102,52 @@ export function classifyVersionChange(from: string, to: string): VersionChange {
 	} catch {
 		return "upgrade";
 	}
+}
+
+function fullCommit(value: unknown): string | undefined {
+	return typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value) ? value.toLowerCase() : undefined;
+}
+
+function sourcePin(entry: MarketplacePluginEntry): string | undefined {
+	const { source } = entry;
+	return typeof source !== "string" && source.source !== "npm" ? fullCommit(source.sha) : undefined;
+}
+
+// Legacy whole-repo installs retain the detached HEAD. A cached git-subdir has no Git metadata.
+async function installedHead(dir: string): Promise<string | undefined> {
+	try {
+		const head = (await Bun.file(path.join(dir, ".git", "HEAD")).text()).trim();
+		return fullCommit(head) ?? (await vcs.git(dir)?.headSha()) ?? undefined;
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
+	}
+}
+
+interface CatalogVersion {
+	pluginId: string;
+	scope: "user" | "project";
+	from: string;
+	to: string | undefined;
+	declared: boolean;
+	pin?: { installed: string | undefined; target: string };
+}
+
+function formatInstalledVersion(version: string, sha?: string): string {
+	return sha ? `${version} (${sha.slice(0, 12)})` : version;
+}
+
+function describeChange(row: CatalogVersion) {
+	if (row.pin) {
+		const { installed, target } = row.pin;
+		const change: VersionChange = installed === target ? "reinstall" : "upgrade";
+		return {
+			from: formatInstalledVersion(row.from, installed),
+			to: `git:${target.slice(0, 12)}`,
+			change,
+		};
+	}
+	return { from: row.from, to: row.to, change: row.to ? classifyVersionChange(row.from, row.to) : undefined };
 }
 
 // ── Manager ──────────────────────────────────────────────────────────────────
@@ -413,6 +460,7 @@ export class MarketplaceManager {
 		// forced reinstall can reuse the same cache key, so validation after
 		// cachePlugin would already have destroyed the prior contents on failure.
 		let version!: string;
+		let gitCommitSha: string | undefined;
 		let cachePath!: string;
 		let packageName!: string;
 		let previousPackageNames!: Set<string>;
@@ -428,6 +476,12 @@ export class MarketplaceManager {
 				otherScopeOldNames.set(entry.installPath, await this.#resolvePluginPackageName(entry.installPath, name));
 			}
 
+			if (tempCloneRoot) {
+				gitCommitSha = await installedHead(tempCloneRoot);
+				const pin = sourcePin(pluginEntry);
+				if (pin && gitCommitSha !== pin)
+					throw new Error(`Checkout for ${pluginId} does not match pinned commit ${pin}`);
+			}
 			version = (await this.#resolveCatalogVersion(pluginEntry, sourcePath)) ?? "0.0.0";
 			packageName = await this.#resolvePluginPackageName(sourcePath, name);
 			// Resolve the runtime names this plugin id currently owns BEFORE cachePlugin
@@ -468,15 +522,17 @@ export class MarketplaceManager {
 			version,
 			installedAt: now,
 			lastUpdated: now,
+			...(gitCommitSha && { gitCommitSha }),
 			...(wasDisabled ? { enabled: false } : {}),
 		};
 
-		// One write replaces the old entries with the new one, so a running session that reads the
-		// registry during the upgrade never finds the plugin missing.
+		// Discovery resolves conflicting skill names in registry order. Replacing a key keeps
+		// its position; deleting and re-adding it would give another plugin the bare name.
 		const currentInstReg = await readInstalledPluginsRegistry(registryPath);
-		const baseInstReg =
-			existing && existing.length > 0 ? removeInstalledPlugin(currentInstReg, pluginId) : currentInstReg;
-		await writeInstalledPluginsRegistry(registryPath, addInstalledPlugin(baseInstReg, pluginId, installedEntry));
+		const updated = existing?.length
+			? { ...currentInstReg, plugins: { ...currentInstReg.plugins, [pluginId]: [installedEntry] } }
+			: addInstalledPlugin(currentInstReg, pluginId, installedEntry);
+		await writeInstalledPluginsRegistry(registryPath, updated);
 		if (scope === "project") await this.#trackProjectRegistry();
 
 		// Only now clean up old installs — the new one is cached and registered, so the
@@ -751,17 +807,13 @@ export class MarketplaceManager {
 		}
 	}
 
-	// Compare installed plugin versions against the version each catalog entry currently publishes
-	// (see #resolveCatalogVersion). Returns one entry per (pluginId, scope) pair that is outdated.
-	// Plugins whose catalog side declares no version are skipped: the "0.0.0" a reinstall records
-	// for them is a fallback, not a newer version, and an unattended upgrade must not replace a
-	// tagged install with it. The named force-reinstall preview still shows that fallback.
 	async checkForUpdates(): Promise<Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }>> {
 		const updates: Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string }> = [];
 		for (const row of await this.listCatalogVersions()) {
-			const { to } = row;
-			if (to && row.declared && classifyVersionChange(row.from, to) === "upgrade") {
-				updates.push({ pluginId: row.pluginId, scope: row.scope, from: row.from, to });
+			if (row.pin ? row.pin.installed === row.pin.target : !row.declared) continue;
+			const { from, to, change } = describeChange(row);
+			if (to && change === "upgrade") {
+				updates.push({ pluginId: row.pluginId, scope: row.scope, from, to });
 			}
 		}
 		return updates;
@@ -771,19 +823,10 @@ export class MarketplaceManager {
 	// installed version and the version a reinstall would record now. A local source that declares no
 	// version gets `installPlugin`'s "0.0.0" fallback, and `declared` is false for that row; `to` is
 	// undefined only for a remote source with no catalog version (known only after cloning). Same,
-	// older and newer versions all appear; reads only the registries, cached catalogs and local
-	// manifests.
-	async listCatalogVersions(): Promise<
-		Array<{ pluginId: string; scope: "user" | "project"; from: string; to: string | undefined; declared: boolean }>
-	> {
+	// older and newer versions all appear; pin comparisons use only local metadata.
+	async listCatalogVersions(): Promise<CatalogVersion[]> {
 		const mktReg = await readMarketplacesRegistry(this.#opts.marketplacesRegistryPath);
-		const rows: Array<{
-			pluginId: string;
-			scope: "user" | "project";
-			from: string;
-			to: string | undefined;
-			declared: boolean;
-		}> = [];
+		const rows: CatalogVersion[] = [];
 
 		// Keyed by (path, scope) so each scope is checked independently.
 		// A plugin current in user scope but stale in project scope must still appear.
@@ -805,6 +848,7 @@ export class MarketplaceManager {
 
 				let catalogVersion: string | undefined;
 				let declared = false;
+				let pin: CatalogVersion["pin"];
 				try {
 					const catalog = await this.#readCatalog(mktEntry);
 					const pluginEntry = catalog.plugins.find(p => p.name === parsed.name);
@@ -818,11 +862,16 @@ export class MarketplaceManager {
 					const resolved = await this.#resolveCatalogVersion(pluginEntry, pluginDir);
 					declared = resolved !== undefined;
 					catalogVersion = resolved ?? (pluginDir ? "0.0.0" : undefined);
+					const target = declared ? undefined : sourcePin(pluginEntry);
+					if (target) {
+						const sha = fullCommit(installed.gitCommitSha) ?? (await installedHead(installed.installPath));
+						pin = { installed: sha, target };
+					}
 				} catch {
 					continue;
 				}
 
-				rows.push({ pluginId, scope, from: installed.version, to: catalogVersion, declared });
+				rows.push({ pluginId, scope, from: installed.version, to: catalogVersion, declared, pin });
 			}
 		}
 
@@ -848,8 +897,7 @@ export class MarketplaceManager {
 
 	// What `upgradePlugin(pluginId, scope)` (scope given) or `upgradePluginAcrossScopes(pluginId)`
 	// (no scope) would reinstall, one row per scope in the same order, without changing anything.
-	// Throws the errors the real upgrade would throw before it writes. `to` is undefined only when a
-	// remote source declares no catalog version (known only after fetching the source).
+	// A pinned revision is known before fetching even when the manifest version isn't.
 	async previewUpgradePlugin(
 		pluginId: string,
 		scope?: "user" | "project",
@@ -867,8 +915,8 @@ export class MarketplaceManager {
 		for (const target of scopes) {
 			await this.validateInstallPlugin(name, marketplace, { force: true, scope: target });
 			const row = versions.find(v => v.pluginId === pluginId && v.scope === target);
-			const change = row?.to ? classifyVersionChange(row.from, row.to) : undefined;
-			rows.push({ scope: target, from: row?.from, to: row?.to, change });
+			if (row) rows.push({ scope: target, ...describeChange(row) });
+			else rows.push({ scope: target, from: undefined, to: undefined });
 		}
 		return rows;
 	}
@@ -928,9 +976,14 @@ export class MarketplaceManager {
 		for (const update of updates) {
 			try {
 				const entry = await this.upgradePlugin(update.pluginId, update.scope);
-				results.push({ pluginId: update.pluginId, scope: update.scope, from: update.from, to: entry.version });
-			} catch {
-				// Skip this entry; partial upgrades are better than none.
+				const to = formatInstalledVersion(entry.version, entry.gitCommitSha);
+				results.push({ pluginId: update.pluginId, scope: update.scope, from: update.from, to });
+			} catch (err) {
+				logger.warn("Marketplace plugin upgrade failed", {
+					pluginId: update.pluginId,
+					scope: update.scope,
+					error: String(err),
+				});
 			}
 		}
 		return results;

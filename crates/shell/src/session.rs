@@ -401,18 +401,27 @@ impl LatestImage {
 		if latest.resources {
 			return true;
 		}
-		let changes = latest.image.0.image().diff(initial.0.image());
+		// Root-only records are not part of the fork image.
+		let store = &latest.image.0;
+		let changed = |key| store.record(Key::Misc(key)) != initial.0.record(Key::Misc(key));
+		if changed(MiscKey::Rlimits) || changed(MiscKey::Getopts) || changed(MiscKey::Mode) {
+			return true;
+		}
+		// A host-supplied working directory is replayable, a shell change is not.
+		let cwd = store.record(Key::Misc(MiscKey::Cwd));
+		if cwd != initial.0.record(Key::Misc(MiscKey::Cwd))
+			&& !matches!(cwd, Some(Record::Misc(dir)) if Some(dir) == latest.injected_cwd.as_ref())
+		{
+			return true;
+		}
+		let changes = store.image().diff(initial.0.image());
 		changes.changes().any(|(key, record)| match key {
-			// A host-supplied working directory is replayable, a shell change is not.
-			Key::Misc(MiscKey::Cwd) => {
-				!matches!(record, Some(Record::Misc(dir)) if Some(dir) == latest.injected_cwd.as_ref())
-			},
 			Key::Var(name) if name.as_bytes() == b"PWD" => !matches!(
 				record,
 				Some(Record::Var(var)) if var.attrs == crate::bash::Attrs::EXPORT
 					&& matches!(&var.value, crate::bash::VarValue::Str(dir) if Some(dir) == latest.injected_cwd.as_ref())
 			),
-			Key::Var(_) | Key::DirStack | Key::Misc(MiscKey::Rlimits | MiscKey::ZshRlimits | MiscKey::Getopts) => true,
+			Key::Var(_) | Key::DirStack | Key::Misc(MiscKey::ZshRlimits) => true,
 			_ => carried(key),
 		})
 	}

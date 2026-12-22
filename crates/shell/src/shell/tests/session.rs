@@ -1310,8 +1310,14 @@ async fn persistent_state_distinguishes_queries_from_shell_changes() {
 	run_ok(&shell, "unset OMP_PARK_TEST").await;
 	assert!(!shell.has_persistent_state());
 
+	let options = Shell::new(None);
+	run_ok(&options, "getopts ab OMP_OPT -ab; unset OMP_OPT OPTARG").await;
+	assert!(options.has_persistent_state());
+	assert_eq!(run_ok(&options, "getopts ab OMP_OPT -ab; printf %s \"$OMP_OPT\"").await, "b");
+
 	for command in [
 		"f() { :; }",
+		"emulate sh",
 		"alias q=true",
 		"set -u",
 		"trap ':' USR1",
@@ -1320,6 +1326,7 @@ async fn persistent_state_distinguishes_queries_from_shell_changes() {
 		#[cfg(unix)]
 		"ulimit -Sf 0",
 		"cd ..",
+		"cd ..; PWD=$OLDPWD; unset OLDPWD",
 		"exec 8>&1",
 		"sleep 30 &",
 	] {

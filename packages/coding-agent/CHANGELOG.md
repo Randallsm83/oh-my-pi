@@ -16,6 +16,8 @@
 - Added `OMP_SHELL_PRIVATE_ENV` to keep selected host variables out of shell commands and services. A launcher can grant a subset to its managed zsh bootstrap with `OMP_SHELL_PRIVATE_ZSH`, `ZDOTDIR` and `OMP_SHELL_ZSH_ENV`. Explicit project values still take precedence.
 - Added `excludePathPrefixes` to path-scoped arrays, including `skills.ignoredSkills` and `ttsr.disabledRules`, so skill and rule exclusions follow working-directory changes without launcher-specific configuration.
   Existing sessions must be relaunched into the rebuilt binary before reading the new scoped skill/rule arrays; older in-process workers do not support these settings.
+- `omp --incognito` starts a session that is not saved, keeps auxiliary model calls on the active model's provider (`--offline`), and loads `incognito.yml` from the agent directory over all other settings, so memory and auto-learn can stay off for that run. The launch fails if the file is missing.
+- Prompts typed in an unsaved session (`--no-session` or `--incognito`) are no longer added to prompt history.
 
 ### Changed
 

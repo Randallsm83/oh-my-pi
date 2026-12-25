@@ -92,6 +92,8 @@ const BOOLEAN_FIELDS = {
 	"--from-codex": "fromCodex",
 	"--from-agy": "fromAgy",
 	"--no-session": "noSession",
+	/** `--no-session` and `--offline`, plus the agent dir's `incognito.yml` overlay; `parseArgs` expands it. */
+	"--incognito": "incognito",
 	"--no-tools": "noTools",
 	"--no-lsp": "noLsp",
 	"--no-pty": "noPty",

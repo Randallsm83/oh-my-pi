@@ -2021,6 +2021,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			composer.setHistory(
 				storage.getRecent(100).map(entry => entry.prompt),
 				text => {
+					// An unsaved session (`--no-session`, `--incognito`) has no file, and its prompts stay off disk too.
+					if (!this.sessionManager.getSessionFile()) return;
 					storage.add(text, getProjectDir()).catch(error => {
 						logger.error("HistoryStorage add failed", { error: String(error) });
 					});

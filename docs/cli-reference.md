@@ -78,6 +78,7 @@ Argument handling:
 | `--config <file>`     | Load an extra `config.yml`-style overlay for this run (repeatable). An overlay that sets a setting the early composer draws (`tui.screen`, theme, symbols, composer shape, …) skips that frame; see `--prepaint`. |
 | `--session-dir <dir>` | Directory for session storage and lookup.                                                                                                                                                                         |
 | `--no-session`        | Don't save the session (ephemeral).                                                                                                                                                                               |
+| `--incognito`         | `--no-session` and `--offline`, plus `incognito.yml` from the agent directory loaded over every other setting. Fails if that file is missing.                                                                     |
 
 #### Session history
 

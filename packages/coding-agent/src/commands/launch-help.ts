@@ -89,6 +89,10 @@ export const launchHelp = {
 			description: "Open the session with this ID (a lowercase UUID), or start one under it",
 		}),
 		"no-session": Flags.boolean({ description: "Don't save session (ephemeral)" }),
+		incognito: Flags.boolean({
+			description:
+				"Don't save session, imply --offline, and load incognito.yml from the agent directory last (memory and auto-learn off)",
+		}),
 		models: Flags.string({
 			description: `Comma-separated model patterns for ${formatKey("ctrl+p", { preset: "ascii", platform: keyHintPlatform() })} cycling`,
 		}),

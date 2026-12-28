@@ -1,5 +1,5 @@
 /**
- * Process tree for hibernate-console.test.ts: the real idle supervisor over a minimal runtime.
+ * Process tree for the console case in hibernate-journal.test.ts: the real idle supervisor over a minimal runtime.
  *
  * - `supervisor <cwd>`: owns the terminal and parks its runtime after a short idle period.
  * - `runtime <cwd>`: inherits the terminal like the interactive CLI. The first one saves a journal and

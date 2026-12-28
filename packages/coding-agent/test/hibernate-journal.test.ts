@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { closeDaemonClient, daemonClient } from "../src/daemon/client";
@@ -196,4 +197,42 @@ describe("hibernating a live journal", () => {
 		await tab.manager.flush();
 		expect(await Bun.file(tab.checkpoint.file).text()).toContain("still active");
 	}, 15_000);
+});
+
+// The retiring runtime puts back the console mode it started under, where Ctrl+C kills every process in the tab.
+describe.skipIf(process.platform !== "win32")("hibernating in a Windows console", () => {
+	const dirs = useTempAgentDir("omp-park-console-");
+
+	it("delivers Ctrl+C to the woken session instead of killing the tab", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		let output = "";
+		const proc = Bun.spawn({
+			cmd: [process.execPath, path.join(import.meta.dir, "fixtures/hibernate-console.ts"), "supervisor", dirs.cwd],
+			cwd: path.join(import.meta.dir, ".."),
+			env: { ...process.env, PI_CODING_AGENT_DIR: dirs.dir },
+			terminal: {
+				cols: 100,
+				rows: 30,
+				data(_terminal, bytes) {
+					output += Buffer.from(bytes).toString("utf8");
+				},
+			},
+		});
+		const shows = (text: string) => waitFor(() => output.includes(text) || proc.exitCode !== null, text);
+		try {
+			await shows("Type to resume");
+			proc.terminal!.write("a");
+			await shows("awake");
+			await shows("input 61");
+			proc.terminal!.write("\x03");
+			await shows("input 03");
+
+			expect(output).toContain("input 03");
+			expect(await proc.exited, output).toBe(0);
+		} finally {
+			if (proc.exitCode === null) proc.kill();
+			await proc.exited;
+			proc.terminal!.close();
+		}
+	}, 60_000);
 });

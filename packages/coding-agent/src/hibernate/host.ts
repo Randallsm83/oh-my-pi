@@ -194,6 +194,11 @@ export async function superviseIdle(launch: Launch, launcher: string, idleMs: nu
 					const clean = code === 0 && !runtime.signalCode;
 					if (!clean) terminal.restore();
 					if (phase === "closed") return;
+					// An exiting runtime puts back the console mode it started under, where Ctrl+C kills the tab.
+					if (saved !== null) {
+						restoreConsoleInputMode(saved);
+						enableConsoleVtInput();
+					}
 					// The checkpoint is committed: a crash during teardown loses nothing the supervisor holds.
 					if (phase === "retiring") sleeping();
 					else if (phase === "starting" && checkpoint && !(listening && clean)) {
